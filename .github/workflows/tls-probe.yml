@@ -27,3 +27,5 @@ jobs:
           sh -n experimental/sync-clock.sh
           python3 experimental/test_sync_clock.py
           python3 experimental/test_hardware.py
+          gcc -Os -Wall -Wextra experimental/portal/settings.c -o settings-host
+          python3 experimental/portal/test_settings.py ./settings-host
