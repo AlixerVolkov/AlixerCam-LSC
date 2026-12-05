@@ -26,3 +26,4 @@ jobs:
           sh -n experimental/supervise-session.sh
           sh -n experimental/sync-clock.sh
           python3 experimental/test_sync_clock.py
+          python3 experimental/test_hardware.py
