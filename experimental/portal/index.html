@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AlixerCam LSC · Configuración</title>
+<style>
+:root{color-scheme:light dark;font:15px system-ui;--accent:#4979bc}body{max-width:760px;margin:32px auto;padding:0 18px}h1{font-size:26px}fieldset{border:1px solid #8886;border-radius:10px;padding:18px;margin:16px 0}legend{font-weight:600}label{display:block;margin:10px 0 4px}input,select{box-sizing:border-box;width:100%;padding:10px;border:1px solid #8888;border-radius:6px;background:transparent;color:inherit}button{background:var(--accent);color:white;border:0;border-radius:7px;padding:12px 24px;font-weight:600}small{opacity:.8}#result{white-space:pre-wrap}
+</style>
+<h1>AlixerCam LSC</h1><p>Configuración local · MQTT TLS · Home Assistant</p>
+<p><strong>Experimental:</strong> guarda una configuración candidata; no activa servicios. Utilizar exclusivamente por HTTPS.</p>
+<form id="settings">
+<fieldset><legend>Acceso administrativo</legend><label>Clave administrativa</label><input name="token" type="password" required autocomplete="off" maxlength="32"></fieldset>
+<fieldset><legend>MQTT seguro</legend>
+<label>Servidor (nombre DNS)</label><input name="host" required maxlength="253" placeholder="mqtt.example.local">
+<label>Puerto TLS</label><input name="port" value="8883" readonly>
+<label>Usuario</label><input name="user" required maxlength="128">
+<label>Contraseña (no se muestra la anterior)</label><input name="password" type="password" required maxlength="512" autocomplete="new-password">
+<label>Identificador de cliente</label><input name="client" required maxlength="23" value="lsc3206233">
+<label>Topic base</label><input name="base" required maxlength="128" value="alixercam/lsc">
+<label>Activar MQTT</label><select name="enabled"><option value="0">No</option><option value="1">Sí</option></select>
+<label>Home Assistant Discovery</label><select name="discovery"><option value="0">No</option><option value="1">Sí</option></select>
+<small>La CA deberá provisionarse por separado. Sin retorno a MQTT sin cifrar.</small>
+</fieldset><fieldset><legend>Hora del sistema</legend><label>Servidor NTP</label><input name="ntp" required maxlength="253" placeholder="ntp.example.local"></fieldset>
+<button type="submit">Aplicar</button><p id="result" role="status"></p></form>
+<script>
+'use strict';const f=document.querySelector('#settings'),r=document.querySelector('#result');
+f.addEventListener('submit',async e=>{e.preventDefault();if(location.protocol!=='https:'){r.textContent='HTTPS obligatorio';return;}try{const p=new URLSearchParams(new FormData(f));const res=await fetch('api/tls_settings_service',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:p.toString(),cache:'no-store',credentials:'same-origin'});const d=await res.json();r.textContent=d.message; }catch(e){r.textContent='Error de comunicación';}finally{f.elements.password.value='';f.elements.token.value='';}});
+</script></html>
