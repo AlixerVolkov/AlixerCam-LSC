@@ -20,3 +20,5 @@ jobs:
           python3 experimental/test_tls_probe.py ./probe-host
           gcc -Os -Wall -Wextra -I mbedtls-3.6.8/include experimental/mqtt_tls_publish.c -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o publish-host
           python3 experimental/test_tls_publish.py ./publish-host
+          gcc -Os -Wall -Wextra -I mbedtls-3.6.8/include experimental/mqtt_tls_session.c -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o session-host
+          python3 experimental/test_tls_session.py ./session-host
