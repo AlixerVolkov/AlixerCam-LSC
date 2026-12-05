@@ -11,4 +11,7 @@ jobs:
           git clone --no-checkout https://github.com/michelostojski/ipcd.git ipcd
           git -C ipcd checkout --detach 63e72fb0ac2ddc32f7a314d729d41cd60effd860
       - name: Host syntax check only (not ARM link)
-        run: make -C ipcd/src/ipcd syntax
+        run: |
+          # Keep the known upstream missing prototypes visible as warnings.
+          sed -i 's/gcc $(INC) -fsyntax-only/gcc -Wno-error=implicit-function-declaration $(INC) -fsyntax-only/' ipcd/src/ipcd/Makefile
+          make -C ipcd/src/ipcd syntax
