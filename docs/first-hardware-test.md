@@ -1,0 +1,7 @@
+# First physical hardware test
+
+The 457400-byte combined ARM executable was transferred to a temporary directory in RAM, verified by SHA256 and executed successfully on the LSC3206233. The broker CA was obtained from the administrator's existing EMQX deployment and validated separately on the test host. The camera resolved the broker and negotiated TLS 1.3 with mandatory CA and hostname verification. The subsequent MQTT CONNECT using existing device credentials failed; broker logs correlated to the temporary test client ID show authentication_failure and authenticator_rejection. No production topics or HA discovery were published by the test. No credential values, private certificates or device dumps are committed.
+
+The router's NTP status confirms an active synchronized service, correcting the earlier assumption that NTP was disabled. The camera's direct NTP request timed out; its clock was temporarily corrected from the router's trusted clock for this test. No persistent NTP or firewall settings changed. Investigate UDP/123 reachability and provision valid scoped MQTT credentials before persistent activation.
+
+The existing camera application and RTSP/ONVIF/portal listeners remained running. Temporary test artifacts were removed after testing. No flash write or firmware replacement. Peak RAM/CPU measurement still requires an accepted MQTT session. Portal HTTPS, transactional configuration activation, controls and native multimedia migration are not yet validated.
