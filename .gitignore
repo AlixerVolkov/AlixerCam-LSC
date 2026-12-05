@@ -1,0 +1,12 @@
+*.bin
+*.sqsh4
+*.img
+*.pem
+*.key
+*.tar
+*.zip
+.env
+backups/
+private/
+__pycache__/
+build/
