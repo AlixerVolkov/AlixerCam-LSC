@@ -1,0 +1,20 @@
+name: Experimental MQTT TLS probe
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify Mbed TLS 3.6.8
+        run: |
+          curl -fsSL --retry 3 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2 -o mbedtls.tar.bz2
+          echo 'bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b  mbedtls.tar.bz2' | sha256sum -c
+          tar -xjf mbedtls.tar.bz2
+      - name: Build and verify loopback MQTT over TLS
+        run: |
+          cmake -S mbedtls-3.6.8 -B build -DCMAKE_BUILD_TYPE=MinSizeRel -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF
+          cmake --build build -j2
+          gcc -Os -I mbedtls-3.6.8/include experimental/mqtt_tls_probe.c -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o probe-host
+          python3 experimental/test_tls_probe.py ./probe-host
