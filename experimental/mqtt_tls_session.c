@@ -4,6 +4,7 @@
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
+#include <time.h>
 #include "mbedtls/ssl.h"
 #include "mbedtls/platform_util.h"
 #include "mbedtls/net_sockets.h"
@@ -59,6 +60,10 @@ static int packet(mbedtls_ssl_context *s, unsigned char type, const unsigned cha
     return write_all(s,h,k) || write_all(s,p,n);
 }
 static volatile sig_atomic_t stopping;
+static long monotonic_sec(void) {
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC,&ts)==0 ? (long)ts.tv_sec : -1;
+}
 static void stop_signal(int sig) { (void)sig; stopping=1; }
 static int recv_packet(mbedtls_ssl_context *s, unsigned char *type, unsigned char *p, size_t *n) {
     unsigned char b; size_t v=0,m=1,i;
@@ -87,6 +92,7 @@ int main(int argc, char **argv) {
     unsigned char type, password[MAX_FIELD], body[MAX_PACKET], incoming[MAX_PACKET];
     size_t passlen=0, n=0, received=0;
     int ping_pending=0;
+    long last_ping;
     /* Clean session, retained QoS 0 will, username and password. */
     const unsigned char proto[]={0,4,'M','Q','T','T',4,0xe6,0,15};
     const unsigned char disconnect[] = {0xe0,0};
@@ -121,7 +127,7 @@ int main(int argc, char **argv) {
     mbedtls_ssl_conf_min_tls_version(&conf,MBEDTLS_SSL_VERSION_TLS1_2);
     mbedtls_ssl_conf_ca_chain(&conf,&ca,NULL);
     mbedtls_ssl_conf_rng(&conf,mbedtls_ctr_drbg_random,&rng);
-    mbedtls_ssl_conf_read_timeout(&conf,5000);
+    mbedtls_ssl_conf_read_timeout(&conf,1000);
     if ((r=mbedtls_ssl_setup(&ssl,&conf)) != 0) goto fail;
     if ((r=mbedtls_ssl_set_hostname(&ssl,argv[1])) != 0) goto fail;
     if ((r=mbedtls_net_connect(&net,argv[1],argv[2],MBEDTLS_NET_PROTO_TCP)) != 0) goto fail;
@@ -143,17 +149,22 @@ int main(int argc, char **argv) {
         type!=0x90 || received!=3 || incoming[0]!=0 || incoming[1]!=1 || incoming[2]>1) { r=-3; goto fail; }
     if (publish_status(&ssl,argv[7],"ON")) { r=-4; goto fail; }
     alarm(0);
+    last_ping=monotonic_sec();
+    if(last_ping<0) { r=-12; goto fail; }
     puts("MQTT session online"); fflush(stdout);
     while (!stopping) {
         size_t topiclen, offset; unsigned qos; unsigned char ack[2];
         /* Bound writes and partial packets; timeouts at packet boundaries trigger keepalive. */
+        long now=monotonic_sec();
         alarm(20);
+        if(now<0 || (ping_pending && now-last_ping>=10)) { r=-5; goto fail; }
+        if(!ping_pending && now-last_ping>=5) {
+            if(write_all(&ssl,ping,sizeof(ping))) { r=-5; goto fail; }
+            ping_pending=1; last_ping=now;
+        }
         r=recv_packet(&ssl,&type,incoming,&received);
         if(stopping) break;
-        if(r==1) {
-            if(ping_pending || write_all(&ssl,ping,sizeof(ping))) { r=-5; goto fail; }
-            ping_pending=1; continue;
-        }
+        if(r==1) continue;
         if(r) goto fail;
         if(type==0xd0 && received==0 && ping_pending) { ping_pending=0; continue; }
         if((type&0xf0)!=0x30 || received<2) { r=-6; goto fail; }
