@@ -1,0 +1,5 @@
+# MQTT TLS publisher milestone
+
+The ARM probe and one-shot authenticated QoS 1 publisher execute under QEMU user-mode with the LSC rootfs uClibc loader. Probe tests pass for trusted host, untrusted CA rejection and hostname mismatch rejection. Publisher tests pass on x86 and emulated ARM for accepted credentials, rejected credentials, mismatched PUBACK and retained publication. The stripped ARM publisher is 443904 bytes. Credentials and payload are read from bounded files; password is not passed on the command line. TLS requires CA and hostname verification, TLS 1.2 or higher, and no plaintext fallback.
+
+This is not a production client: no subscription, persistent session, reconnect queue, LWT or HA integration. No physical camera or production broker connection tested. The live camera reports January 2000, and no NTP daemon was observed, so time synchronization must be solved before TLS. Kernel exposes xz_dec_bcj symbols; ARM filter support specifically is unconfirmed. Keep flash unchanged until these gates and the APP size check pass.
