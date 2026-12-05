@@ -2,7 +2,7 @@
 # Experimental supervisor: requires a separately synchronized clock.
 # Usage: supervise-session.sh /path/to/mqtt_tls_session HOST PORT CA ID USER PW_FILE STATUS_TOPIC CMD_TOPIC
 set -u
-[ "$#" -eq 9 ] || { echo "Invalid session arguments" >&2; exit 2; }
+{ [ "$#" -eq 9 ] || [ "$#" -eq 10 ]; } || { echo "Invalid session arguments" >&2; exit 2; }
 # This floor only rejects a reset RTC; it does not prove correct time.
 MIN_EPOCH=1767225600
 child=''
