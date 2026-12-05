@@ -48,6 +48,12 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert cfg["availability_topic"]=="test/status/online" and cfg["device"]["identifiers"]==["lsc_fixture"]
                     topic,payload=pub(c)
                     assert topic=="test/status/uptime" and int(payload)>=0
+                    topic,payload=pub(c)
+                    assert topic=="homeassistant/sensor/lsc_fixture/memory_available/config"
+                    cfg=json.loads(payload)
+                    assert cfg["state_topic"]=="test/status/memory_available" and cfg["unit_of_measurement"]=="kB"
+                    topic,payload=pub(c)
+                    assert topic=="test/status/memory_available" and int(payload)>0
                     p.send_signal(signal.SIGTERM)
                     assert pub(c)==("test/status/online",b"OFF")
                     assert packet(c)==(0xe0,b"")
