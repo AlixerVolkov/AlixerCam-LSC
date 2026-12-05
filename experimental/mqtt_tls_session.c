@@ -87,12 +87,36 @@ static int publish_status(mbedtls_ssl_context *s, const char *topic, const char 
     field(buf,&n,topic,strlen(topic)); memcpy(buf+n,value,strlen(value)); n+=strlen(value);
     return packet(s,0x31,buf,n);
 }
+/* Optional, read-only HA diagnostic. No physical commands are executed. */
+static int safe_id(const char *s) {
+    size_t i,n=strlen(s);
+    if(!n || n>64) return 0;
+    for(i=0;i<n;i++) if(!((s[i]>='a'&&s[i]<='z')||(s[i]>='A'&&s[i]<='Z')||
+        (s[i]>='0'&&s[i]<='9')||s[i]=='_'||s[i]=='-')) return 0;
+    return 1;
+}
+static int publish_text(mbedtls_ssl_context *s,const char *topic,const char *value,int retain) {
+    unsigned char buf[MAX_FIELD+MAX_PAYLOAD+2]; size_t n=0,len=strlen(value);
+    if(strlen(topic)>MAX_FIELD || len>MAX_PAYLOAD) return -1;
+    field(buf,&n,topic,strlen(topic)); memcpy(buf+n,value,len); n+=len;
+    return packet(s,retain?0x31:0x30,buf,n);
+}
+static int publish_uptime(mbedtls_ssl_context *s,const char *topic) {
+    FILE *f=fopen("/proc/uptime","r"); unsigned long seconds; char value[32]; int ok;
+    if(!f) return -1;
+    ok=fscanf(f,"%lu",&seconds); fclose(f);
+    if(ok!=1) return -1;
+    snprintf(value,sizeof(value),"%lu",seconds);
+    return publish_text(s,topic,value,1);
+}
 int main(int argc, char **argv) {
     int r, rc = 1;
     unsigned char type, password[MAX_FIELD], body[MAX_PACKET], incoming[MAX_PACKET];
     size_t passlen=0, n=0, received=0;
     int ping_pending=0;
-    long last_ping;
+    long last_ping, last_telemetry=0;
+    int diagnostic=argc==10;
+    char telemetry[MAX_FIELD+1], discovery[160], config[2048];
     /* Clean session, retained QoS 0 will, username and password. */
     const unsigned char proto[]={0,4,'M','Q','T','T',4,0xe6,0,15};
     const unsigned char disconnect[] = {0xe0,0};
@@ -103,11 +127,32 @@ int main(int argc, char **argv) {
     mbedtls_x509_crt ca;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context rng;
-    if (argc != 9 || !argv[1][0] ||
+    if ((argc != 9 && argc != 10) || !argv[1][0] ||
         !ascii_field(argv[4],23) || !ascii_field(argv[5],MAX_FIELD) ||
         !ascii_field(argv[7],MAX_FIELD) || !ascii_field(argv[8],MAX_FIELD) ||
         strpbrk(argv[7],"#+") || strpbrk(argv[8],"#+") || !strcmp(argv[7],argv[8])) {
-        fprintf(stderr,"Usage: %s HOST PORT CA CLIENT_ID USER PASSWORD_FILE STATUS_TOPIC COMMAND_TOPIC\n",argv[0]); return 2;
+        fprintf(stderr,"Usage: %s HOST PORT CA CLIENT_ID USER PASSWORD_FILE STATUS_TOPIC COMMAND_TOPIC [DEVICE_ID]\n",argv[0]); return 2;
+    }
+    if(diagnostic) {
+        const char suffix[]="/status/online";
+        size_t len=strlen(argv[7]), tail=sizeof(suffix)-1;
+        int k;
+        /* Restrict interpolation into JSON; normal MQTT topics can be wider. */
+        if(!safe_id(argv[9]) || strpbrk(argv[7],"\\\"") ||
+            len<=tail || strcmp(argv[7]+len-tail,suffix)) {
+            fprintf(stderr,"Diagnostic requires safe device ID and BASE/status/online\n"); return 2;
+        }
+        k=snprintf(telemetry,sizeof(telemetry),"%.*s/status/uptime",(int)(len-tail),argv[7]);
+        if(k<0 || (size_t)k>=sizeof(telemetry)) return 2;
+        k=snprintf(discovery,sizeof(discovery),"homeassistant/sensor/%s/uptime/config",argv[9]);
+        if(k<0 || (size_t)k>=sizeof(discovery)) return 2;
+        k=snprintf(config,sizeof(config),
+            "{\"name\":\"Uptime\",\"unique_id\":\"%s_uptime\",\"state_topic\":\"%s\","
+            "\"availability_topic\":\"%s\",\"payload_available\":\"ON\",\"payload_not_available\":\"OFF\","
+            "\"device_class\":\"duration\",\"unit_of_measurement\":\"s\",\"entity_category\":\"diagnostic\","
+            "\"device\":{\"identifiers\":[\"%s\"],\"name\":\"AlixerCam LSC\"}}",
+            argv[9],telemetry,argv[7],argv[9]);
+        if(k<0 || (size_t)k>=sizeof(config)) return 2;
     }
     if (read_file(argv[6],password,sizeof(password),&passlen)) {
         mbedtls_platform_zeroize(password,sizeof(password));
@@ -151,6 +196,11 @@ int main(int argc, char **argv) {
     alarm(0);
     last_ping=monotonic_sec();
     if(last_ping<0) { r=-12; goto fail; }
+    if(diagnostic) {
+        alarm(20);
+        if(publish_text(&ssl,discovery,config,1) || publish_uptime(&ssl,telemetry)) { r=-13; goto fail; }
+        last_telemetry=last_ping;
+    }
     puts("MQTT session online"); fflush(stdout);
     while (!stopping) {
         size_t topiclen, offset; unsigned qos; unsigned char ack[2];
@@ -161,6 +211,10 @@ int main(int argc, char **argv) {
         if(!ping_pending && now-last_ping>=5) {
             if(write_all(&ssl,ping,sizeof(ping))) { r=-5; goto fail; }
             ping_pending=1; last_ping=now;
+        }
+        if(diagnostic && now-last_telemetry>=30) {
+            if(publish_uptime(&ssl,telemetry)) { r=-13; goto fail; }
+            last_telemetry=now;
         }
         r=recv_packet(&ssl,&type,incoming,&received);
         if(stopping) break;
