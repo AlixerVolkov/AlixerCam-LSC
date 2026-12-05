@@ -17,10 +17,17 @@
 <label>Topic base</label><input name="base" required maxlength="128" value="alixercam/lsc">
 <label>Activar MQTT</label><select name="enabled"><option value="0">No</option><option value="1">Sí</option></select>
 <label>Home Assistant Discovery</label><select name="discovery"><option value="0">No</option><option value="1">Sí</option></select>
-<small>La CA deberá provisionarse por separado. Sin retorno a MQTT sin cifrar.</small>
+<small>Sin retorno a MQTT sin cifrar.</small>
+</fieldset><fieldset><legend>Certificado CA del broker MQTT</legend>
+<label for="ca-file">Importar certificado PEM</label>
+<input id="ca-file" type="file" accept=".pem,.crt,.cer,application/x-pem-file" required>
+<small>Certificado de la autoridad de confianza, o cadena de CA (máximo 4 certificados / 12 KiB). No se admiten claves privadas. Se valida antes de guardar.</small>
+<p id="ca-info" role="status"></p>
 </fieldset><fieldset><legend>Hora del sistema</legend><label>Servidor NTP</label><input name="ntp" required maxlength="253" placeholder="ntp.example.local"></fieldset>
 <button type="submit">Aplicar</button><p id="result" role="status"></p></form>
 <script>
 'use strict';const f=document.querySelector('#settings'),r=document.querySelector('#result');
-f.addEventListener('submit',async e=>{e.preventDefault();if(location.protocol!=='https:'){r.textContent='HTTPS obligatorio';return;}try{const p=new URLSearchParams(new FormData(f));const res=await fetch('api/tls_settings_service',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:p.toString(),cache:'no-store',credentials:'same-origin'});const d=await res.json();r.textContent=d.message; }catch(e){r.textContent='Error de comunicación';}finally{f.elements.password.value='';f.elements.token.value='';}});
+const ca=document.querySelector('#ca-file'),info=document.querySelector('#ca-info');
+ca.addEventListener('change',()=>{const file=ca.files[0];info.textContent=file?file.name+' · '+file.size+' bytes':'';});
+f.addEventListener('submit',async e=>{e.preventDefault();if(location.protocol!=='https:'){r.textContent='HTTPS obligatorio';return;}try{const file=ca.files[0];if(!file||file.size>12288){r.textContent='Selecciona un certificado PEM de hasta 12 KiB';return;}const p=new URLSearchParams(new FormData(f));p.set('ca_pem',await file.text());const res=await fetch('api/tls_settings_service',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:p.toString(),cache:'no-store',credentials:'same-origin'});const d=await res.json();r.textContent=d.message; }catch(e){r.textContent='Error de comunicación';}finally{f.elements.password.value='';f.elements.token.value='';}});
 </script></html>
