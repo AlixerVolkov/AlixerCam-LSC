@@ -1,0 +1,14 @@
+name: Upstream ipcd source check
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch pinned upstream
+        run: |
+          git clone --no-checkout https://github.com/michelostojski/ipcd.git ipcd
+          git -C ipcd checkout --detach 63e72fb0ac2ddc32f7a314d729d41cd60effd860
+      - name: Host syntax check only (not ARM link)
+        run: make -C ipcd/src/ipcd syntax
