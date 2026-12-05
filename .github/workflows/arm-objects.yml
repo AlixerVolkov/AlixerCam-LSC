@@ -1,0 +1,33 @@
+name: ARM ipcd object build
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  arm-objects:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch pinned toolchain and legacy host dependency
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/tuya/tuya-bsp-gpl-public-components/f95154a12f686d99eb5a88346a149044ca413782/arm-anykav500-linux-uclibcgnueabi.tar.gz -o toolchain.tar.gz
+          echo '8b6e50202fac502c4a8448d91fe3556a9fc9d4fceb99b2dae3163383428c5582  toolchain.tar.gz' | sha256sum -c
+          tar -xzf toolchain.tar.gz
+          curl -fsSL --retry 3 https://archive.debian.org/debian/pool/main/m/mpfr4/libmpfr4_3.1.5-1_amd64.deb -o mpfr.deb
+          echo '95730a4709b898ffaf677f9b3ab6f6ebef5a96866589a8cf5f775448b3413a98  mpfr.deb' | sha256sum -c
+          dpkg-deb -x mpfr.deb legacy-host
+          echo "LD_LIBRARY_PATH=$PWD/legacy-host/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          echo "CROSS_GCC=$PWD/arm-anykav500-linux-uclibcgnueabi/arm-anykav500-linux-uclibcgnueabi/bin/arm-anykav500-linux-uclibcgnueabi-gcc" >> "$GITHUB_ENV"
+      - name: Verify compiler ABI
+        run: |
+          "$CROSS_GCC" --version
+          printf 'int main(void){return 0;}\n' > probe.c
+          "$CROSS_GCC" -march=armv5te -mfloat-abi=soft probe.c -o probe
+          readelf -h probe | grep 'soft-float ABI'
+          readelf -l probe | grep 'ld-uClibc.so.0'
+      - name: Compile pinned ipcd source to ARM objects
+        run: |
+          git clone --no-checkout https://github.com/michelostojski/ipcd.git ipcd
+          git -C ipcd checkout --detach 63e72fb0ac2ddc32f7a314d729d41cd60effd860
+          cd ipcd/src/ipcd
+          make -j2 CROSS_GCC="$CROSS_GCC" src/{audio_in,audio_out,auth,button,cap_pipeline,cfgfile,dns_spoof,http_srv,ir,led,main,onvif_auth,onvif_events,onvif,onvif_ptz,onvif_wsd,ptz_motor,rtsp_server,snapshot,stats,timesync,web_assets,wifi_cfg,wifi_ctrl}.o
+          test "$(find src -maxdepth 1 -name '*.o' | wc -l)" -eq 24
+          readelf -h src/main.o | grep ARM
