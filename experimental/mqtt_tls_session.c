@@ -109,6 +109,18 @@ static int publish_uptime(mbedtls_ssl_context *s,const char *topic) {
     snprintf(value,sizeof(value),"%lu",seconds);
     return publish_text(s,topic,value,1);
 }
+static int publish_memory(mbedtls_ssl_context *s,const char *topic) {
+    FILE *f=fopen("/proc/meminfo","r"); char line[128], value[32]; unsigned long kb;
+    int found=0;
+    if(!f) return -1;
+    while(fgets(line,sizeof(line),f)) {
+        if(sscanf(line,"MemAvailable: %lu kB",&kb)==1) { found=1; break; }
+    }
+    fclose(f);
+    if(!found) return 0; /* Do not invent a value on old kernels. */
+    snprintf(value,sizeof(value),"%lu",kb);
+    return publish_text(s,topic,value,1);
+}
 int main(int argc, char **argv) {
     int r, rc = 1;
     unsigned char type, password[MAX_FIELD], body[MAX_PACKET], incoming[MAX_PACKET];
@@ -117,6 +129,7 @@ int main(int argc, char **argv) {
     long last_ping, last_telemetry=0;
     int diagnostic=argc==10;
     char telemetry[MAX_FIELD+1], discovery[160], config[2048];
+    char memory[MAX_FIELD+1], memory_discovery[160], memory_config[2048];
     /* Clean session, retained QoS 0 will, username and password. */
     const unsigned char proto[]={0,4,'M','Q','T','T',4,0xe6,0,15};
     const unsigned char disconnect[] = {0xe0,0};
@@ -153,6 +166,17 @@ int main(int argc, char **argv) {
             "\"device\":{\"identifiers\":[\"%s\"],\"name\":\"AlixerCam LSC\"}}",
             argv[9],telemetry,argv[7],argv[9]);
         if(k<0 || (size_t)k>=sizeof(config)) return 2;
+        k=snprintf(memory,sizeof(memory),"%.*s/status/memory_available",(int)(len-tail),argv[7]);
+        if(k<0 || (size_t)k>=sizeof(memory)) return 2;
+        k=snprintf(memory_discovery,sizeof(memory_discovery),"homeassistant/sensor/%s/memory_available/config",argv[9]);
+        if(k<0 || (size_t)k>=sizeof(memory_discovery)) return 2;
+        k=snprintf(memory_config,sizeof(memory_config),
+            "{\"name\":\"Available memory\",\"unique_id\":\"%s_memory_available\",\"state_topic\":\"%s\","
+            "\"availability_topic\":\"%s\",\"payload_available\":\"ON\",\"payload_not_available\":\"OFF\","
+            "\"device_class\":\"data_size\",\"unit_of_measurement\":\"kB\",\"entity_category\":\"diagnostic\","
+            "\"device\":{\"identifiers\":[\"%s\"],\"name\":\"AlixerCam LSC\"}}",
+            argv[9],memory,argv[7],argv[9]);
+        if(k<0 || (size_t)k>=sizeof(memory_config)) return 2;
     }
     if (read_file(argv[6],password,sizeof(password),&passlen)) {
         mbedtls_platform_zeroize(password,sizeof(password));
@@ -198,7 +222,8 @@ int main(int argc, char **argv) {
     if(last_ping<0) { r=-12; goto fail; }
     if(diagnostic) {
         alarm(20);
-        if(publish_text(&ssl,discovery,config,1) || publish_uptime(&ssl,telemetry)) { r=-13; goto fail; }
+        if(publish_text(&ssl,discovery,config,1) || publish_uptime(&ssl,telemetry) ||
+            publish_text(&ssl,memory_discovery,memory_config,1) || publish_memory(&ssl,memory)) { r=-13; goto fail; }
         last_telemetry=last_ping;
     }
     puts("MQTT session online"); fflush(stdout);
@@ -213,7 +238,7 @@ int main(int argc, char **argv) {
             ping_pending=1; last_ping=now;
         }
         if(diagnostic && now-last_telemetry>=30) {
-            if(publish_uptime(&ssl,telemetry)) { r=-13; goto fail; }
+            if(publish_uptime(&ssl,telemetry) || publish_memory(&ssl,memory)) { r=-13; goto fail; }
             last_telemetry=now;
         }
         r=recv_packet(&ssl,&type,incoming,&received);
