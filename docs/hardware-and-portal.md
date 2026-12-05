@@ -1,0 +1,7 @@
+# Hardware and portal migration
+
+The installed v0.9 scripts expose PTZ step movement (-m left/right/up/down -s 0.10), stop, home, status LED, white light and brightness. The installed MQTT command handler does not implement a siren. The experimental hardware-dispatch.sh adapter requires explicit local opt-in, exact command/value allowlists and bounded subprocess timeouts. It is not connected to the MQTT receiver yet; replay handling, topic authorization, motor stop on timeout and hardware tests are required before enabling remote controls. hardware-read.sh reads sysfs without exporting PWM or changing its period. Both passed fixture tests.
+
+The persistent TLS session now publishes retained HA discovery and available memory from /proc/meminfo alongside uptime. Initial publications passed on x86 and emulated ARM; periodic cadence and broker integration are not hardware validated.
+
+The existing portal uses a separate lighttpd listener (8081), a generated token in writable CONFIG and an ELF CGI settings_service. Do not copy its binary into the public repo. Replacement should use authenticated POST, CSRF protection, certificate validation, write-only password fields, restricted CA upload, configurable NTP peer, atomic configuration writes with rollback, and a single Apply action. Keep ONVIF port 8080 untouched. Portal replacement is not implemented yet; no live settings or firmware changed.
