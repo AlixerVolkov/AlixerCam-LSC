@@ -1,0 +1,67 @@
+name: OTA11 ARM nano editor
+on:
+  push:
+    branches: [ota6-local]
+    paths: ['.github/workflows/ota11-nano.yml','experimental/ota11/nano/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  nano:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned toolchain and legacy host dependency
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/tuya/tuya-bsp-gpl-public-components/f95154a12f686d99eb5a88346a149044ca413782/arm-anykav500-linux-uclibcgnueabi.tar.gz -o toolchain.tar.gz
+          echo '8b6e50202fac502c4a8448d91fe3556a9fc9d4fceb99b2dae3163383428c5582  toolchain.tar.gz' | sha256sum -c
+          tar -xzf toolchain.tar.gz
+          curl -fsSL --retry 3 https://archive.debian.org/debian/pool/main/m/mpfr4/libmpfr4_3.1.5-1_amd64.deb -o mpfr.deb
+          echo '95730a4709b898ffaf677f9b3ab6f6ebef5a96866589a8cf5f775448b3413a98  mpfr.deb' | sha256sum -c
+          dpkg-deb -x mpfr.deb legacy-host
+          echo "LD_LIBRARY_PATH=$PWD/legacy-host/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          echo "CROSS_GCC=$PWD/arm-anykav500-linux-uclibcgnueabi/arm-anykav500-linux-uclibcgnueabi/bin/arm-anykav500-linux-uclibcgnueabi-gcc" >> "$GITHUB_ENV"
+      - name: Build pinned nano and static wide ncurses for ARMv5TE
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 3 https://ftp.gnu.org/gnu/ncurses/ncurses-6.4.tar.gz -o ncurses.tar.gz
+          echo '6931283d9ac87c5073f30b6290c4c75f21632bb4fc3603ac8100812bed248159  ncurses.tar.gz' | sha256sum -c
+          curl -fsSL --retry 3 https://www.nano-editor.org/dist/v7/nano-7.2.tar.xz -o nano.tar.xz
+          echo '86f3442768bd2873cec693f83cdf80b4b444ad3cc14760b74361474fc87a4526  nano.tar.xz' | sha256sum -c
+          tar xf ncurses.tar.gz
+          tar xf nano.tar.xz
+          PREFIX="$PWD/curses-arm"
+          HOST=$("$CROSS_GCC" -dumpmachine)
+          export CC="$CROSS_GCC" AR="${CROSS_GCC%gcc}ar" RANLIB="${CROSS_GCC%gcc}ranlib" STRIP="${CROSS_GCC%gcc}strip"
+          export CFLAGS="-Os -march=armv5te -mfloat-abi=soft -ffunction-sections -fdata-sections"
+          export LDFLAGS="-Wl,--gc-sections"
+          (
+            cd ncurses-6.4
+            ./configure --build="$(sh config.guess)" --host="$HOST" --prefix="$PREFIX" --enable-widec --with-normal --without-shared --without-debug --without-profile --without-cxx --without-cxx-binding --without-ada --without-tests --without-progs --without-manpages --disable-db-install --with-default-terminfo-dir=/usr/share/terminfo --with-terminfo-dirs=/usr/share/terminfo --with-fallbacks=vt100,vt102,xterm,linux,ansi,dumb
+            make -j2 libs
+            make install.libs install.includes
+          )
+          (
+            cd nano-7.2
+            export CPPFLAGS="-I$PREFIX/include/ncursesw -I$PREFIX/include"
+            export LDFLAGS="-L$PREFIX/lib -Wl,--gc-sections"
+            export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
+            ./configure --build="$(sh config.guess)" --host="$HOST" --prefix=/usr --enable-tiny --enable-utf8 --disable-nls --disable-libmagic --disable-speller
+            make -j2
+          )
+          mkdir -p nano-artifact/bin nano-artifact/share/terminfo nano-artifact/share/licenses
+          cp nano-7.2/src/nano nano-artifact/bin/nano
+          "$STRIP" nano-artifact/bin/nano
+          tic -x -o nano-artifact/share/terminfo -e vt100,vt102,vt220,xterm,xterm-256color,linux,ansi,dumb,screen,screen-256color ncurses-6.4/misc/terminfo.src
+          cp nano-7.2/COPYING nano-artifact/share/licenses/nano-COPYING
+          cp ncurses-6.4/COPYING nano-artifact/share/licenses/ncurses-COPYING
+          readelf -h -A -l -d nano-artifact/bin/nano > nano-artifact/elf.txt
+          cat nano-artifact/elf.txt
+          # Refuse accidental shared ncurses dependencies.
+          ! readelf -d nano-artifact/bin/nano | grep -E 'NEEDED.*(ncurses|tinfo)'
+          (cd nano-artifact && find bin share -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ota11-nano-arm
+          path: nano-artifact/
+          if-no-files-found: error
