@@ -1,0 +1,5 @@
+# Legacy HA migration
+
+Keep the original device identifier `lsc3206233` and base topic `lsc/camera1` on migration. Existing discovery unique IDs use the device ID followed by `_rtsp`, `_onvif`, `_wsd`, `_ip`, `_position`, `_home`, `_left`, `_right`, `_up`, `_down`, `_status_led`, `_white_light`. Preserve component types and discovery object IDs. Do not remove the legacy entities or silently replace their IDs.
+
+The new TLS session can optionally subscribe to five exact command topics under the existing base: `cmd/ptz`, `cmd/home`, `cmd/status_led`, `cmd/white_light`, `cmd/white_light/brightness`. Commands are validated, retained and DUP-marked deliveries ignored, and at most one hardware worker is started at a time. This is not a full replay-prevention guarantee. Controls remain disabled by default. Busy commands are dropped; safe motor stop on timeout, state readback, ACL scoping and physical testing remain necessary before activation. A simulated worker test passed on host and emulated ARM. Discovery for the legacy controls and their state reporting is not yet migrated. No physical commands were issued.
