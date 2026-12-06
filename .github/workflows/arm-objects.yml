@@ -126,7 +126,7 @@ jobs:
         run: |
           mkdir -p overlay/local/lsc/{bin,scripts} overlay/docs
           install -m 755 ipcd/src/ipcd/ipcd overlay/local/lsc/bin/ipcd-lab
-          for script in recovery-identity confirm-boot recovery-start supervise boot-lab; do
+          for script in recovery-identity confirm-boot recovery-start supervise boot-lab physical-preflight; do
             install -m 755 "experimental/local-media/$script.sh" "overlay/local/lsc/scripts/$script.sh"
           done
           install -m 755 experimental/local-wifi/sta.sh overlay/local/lsc/scripts/local-wifi.sh
@@ -138,4 +138,17 @@ jobs:
         with:
           name: ota6-overlay-lab-not-installable
           path: overlay/
+          if-no-files-found: error
+      - name: Package physical loader preflight (no proprietary libraries)
+        run: |
+          mkdir -p physical
+          install -m 755 ipcd/src/ipcd/ipcd physical/ipcd-lab
+          install -m 755 experimental/local-media/physical-preflight.sh physical/preflight.sh
+          cp link-report/LICENSE physical/
+          sh -n physical/preflight.sh
+          (cd physical && sha256sum ipcd-lab preflight.sh LICENSE > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ota6-physical-preflight
+          path: physical/
           if-no-files-found: error
