@@ -31,7 +31,8 @@ jobs:
           python3 experimental/portal/test_settings.py ./settings-host
           gcc -Os -Wall -Wextra -I mbedtls-3.6.8/include -Dmain=mqtt_main -c experimental/mqtt_tls_session.c -o session.o
           gcc -Os -Wall -Wextra -I mbedtls-3.6.8/include -Dmain=portal_main -c experimental/portal/settings.c -o portal.o
-          gcc -Os experimental/service_main.c session.o portal.o -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o alixercam-service
+          gcc -Os -Wall -Wextra -I mbedtls-3.6.8/include -c experimental/portal/https_server.c -o https.o
+          gcc -Os experimental/service_main.c session.o portal.o https.o -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o alixercam-service
           ln -s alixercam-service tls_settings_service
           python3 experimental/portal/test_settings.py ./settings-host
           python3 experimental/test_tls_discovery.py ./alixercam-service
