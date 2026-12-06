@@ -43,3 +43,4 @@ jobs:
           python3 experimental/test_runtime.py
           sh -n experimental/boot-tls.sh
           python3 experimental/test_boot_tls.py
+          python3 experimental/test_tls_controls.py ./session-host
