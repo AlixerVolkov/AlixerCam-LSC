@@ -6,6 +6,7 @@ jobs:
   arm-objects:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - name: Fetch pinned toolchain and legacy host dependency
         run: |
           curl -fsSL --retry 3 https://raw.githubusercontent.com/tuya/tuya-bsp-gpl-public-components/f95154a12f686d99eb5a88346a149044ca413782/arm-anykav500-linux-uclibcgnueabi.tar.gz -o toolchain.tar.gz
@@ -120,4 +121,21 @@ jobs:
         with:
           name: ipcd-reference-link-report
           path: link-report/
+          if-no-files-found: error
+      - name: Assemble laboratory overlay without OEM libraries or private config
+        run: |
+          mkdir -p overlay/local/lsc/{bin,scripts} overlay/docs
+          install -m 755 ipcd/src/ipcd/ipcd overlay/local/lsc/bin/ipcd-lab
+          for script in recovery-identity confirm-boot recovery-start supervise boot-lab; do
+            install -m 755 "experimental/local-media/$script.sh" "overlay/local/lsc/scripts/$script.sh"
+          done
+          install -m 755 experimental/local-wifi/sta.sh overlay/local/lsc/scripts/local-wifi.sh
+          cp link-report/{LICENSE,lsc-adaptation.patch,elf.txt,qemu-version.txt,qemu-help.txt} overlay/docs/
+          cp docs/ota6-app-layout.md docs/ota6-compression-budget.md overlay/docs/
+          for script in overlay/local/lsc/scripts/*.sh; do sh -n "$script"; done
+          (cd overlay && find local docs -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ota6-overlay-lab-not-installable
+          path: overlay/
           if-no-files-found: error
