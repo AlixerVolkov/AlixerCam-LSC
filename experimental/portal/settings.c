@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <sys/wait.h>
 #include "mbedtls/x509_crt.h"
 #define MAX_BODY 49152
 #define MAX_CA 12288
@@ -92,7 +93,8 @@ done:
  return rc;
 }
 int main(int argc,char **argv){
- const char *dir=argc==2?argv[1]:"/etc/config";
+ const char *dir=argc>=2?argv[1]:"/etc/config";
+ const char *apply=argc==3?argv[2]:NULL;
  const char *method=getenv("REQUEST_METHOD"),*https=getenv("HTTPS"),*ct=getenv("CONTENT_TYPE"),*cl=getenv("CONTENT_LENGTH");
  char key[64],*end,*pair,*save,*eq,tmp[1024],dest[1024]; long len; size_t i;
  int fd,ok=1,ca_seen=0; FILE *out;
@@ -136,5 +138,15 @@ int main(int argc,char **argv){
  if(fflush(out)||fsync(fd))ok=0;
  if(fclose(out))ok=0;
  if(!ok||rename(tmp,dest)){unlink(tmp);return respond(500,"Internal Server Error","Cannot save candidate");}
+ if(apply){
+  int status; pid_t child, waited;
+  if(apply[0]!='/')return respond(500,"Internal Server Error","Invalid apply helper");
+  child=fork();
+  if(child==0){int nullfd=open("/dev/null",O_WRONLY);if(nullfd<0)_exit(126);dup2(nullfd,1);dup2(nullfd,2);if(nullfd>2)close(nullfd);execl(apply,apply,dir,(char*)0);_exit(127);}
+  if(child<0)return respond(503,"Service Unavailable","Cannot start validation");
+  do{waited=waitpid(child,&status,0);}while(waited<0&&errno==EINTR);
+  if(waited<0||!WIFEXITED(status)||WEXITSTATUS(status))return respond(409,"Conflict","Validation failed; active configuration unchanged");
+  return respond(200,"OK","Configuration validated and saved; service reload requested");
+ }
  return respond(200,"OK","Candidate and CA saved; service activation not implemented");
 }
