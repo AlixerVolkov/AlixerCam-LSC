@@ -20,9 +20,15 @@
 #include "mbedtls/pk.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/platform_util.h"
+#ifndef S
 #define S "/tmp/lsc/state/"
+#endif
+#ifndef PROFILE
 #define PROFILE "/etc/config/ipcd.conf"
+#endif
+#ifndef DISPATCH
 #define DISPATCH "/usr/local/lsc/scripts/hardware-dispatch.sh"
+#endif
 #define MAX_HEADER 4096
 #define MAX_BODY 1600
 static volatile sig_atomic_t stopping;
