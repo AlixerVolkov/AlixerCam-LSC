@@ -8,6 +8,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
@@ -606,7 +607,7 @@ fail:
     fprintf(stderr,"TLS/MQTT probe failed: %d\n",r);
 done:
     /* Let the bounded adapter finish; no overlapping workers. */
-    if(worker>0){alarm(20);(void)waitpid(worker,NULL,0);}
+    if(worker>0){kill(worker,SIGTERM);alarm(20);while(waitpid(worker,NULL,0)<0&&errno==EINTR){}}
     if (rc==0) (void)mbedtls_ssl_close_notify(&ssl);
     mbedtls_net_free(&net); mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
     mbedtls_x509_crt_free(&ca); mbedtls_ctr_drbg_free(&rng); mbedtls_entropy_free(&entropy);
