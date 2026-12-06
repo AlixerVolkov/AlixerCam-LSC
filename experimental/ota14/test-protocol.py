@@ -86,6 +86,7 @@ with tempfile.TemporaryDirectory(prefix="lsc-protocol-") as tmp:
         await test(False)
         try:
             n=await test(True)
+            assert n==0,("Expected exact OTA13 regression",n)
             print("Legacy comparison:",n,"accepted profiles",flush=True)
         except Exception as e:
             print("Legacy XML rejected by real client:",type(e).__name__,flush=True)
@@ -149,17 +150,44 @@ with tempfile.TemporaryDirectory(prefix="lsc-protocol-") as tmp:
             session=next(x.split(":",1)[1].strip().split(";")[0] for x in h.splitlines() if x.lower().startswith("session:"))
             rtsp("SETUP",url+"/"+controls[1],3,"Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\nSession: "+session+"\r\n")
             rtsp("PLAY",url,4,"Session: "+session+"\r\n")
+            # Consume actual RTP continuously, including after audio injection.
+            # go2rtc's downstream RTSP server need not answer GET_PARAMETER.
+            counts=[0,0];errors=[];stop=threading.Event()
+            def drain():
+                global buf
+                sock.settimeout(.5)
+                try:
+                    while not stop.is_set():
+                        while len(buf)>=4:
+                            if buf[0]!=36:raise AssertionError("Corrupt interleaved restream frame")
+                            n=4+int.from_bytes(buf[2:4],"big")
+                            if len(buf)<n:break
+                            ch=buf[1]
+                            if ch in (0,2):counts[ch//2]+=1
+                            buf=buf[n:]
+                        try:b=sock.recv(65536)
+                        except TimeoutError:continue
+                        if not b:raise RuntimeError("restream socket closed")
+                        buf+=b
+                except Exception as e:
+                    if not stop.is_set():errors.append(e)
+            reader=threading.Thread(target=drain,daemon=True);reader.start()
             try:
-                before=lib.fixture_returned()
+                deadline=time.monotonic()+5
+                while min(counts)<5 and time.monotonic()<deadline and not errors:time.sleep(.05)
+                assert min(counts)>=5 and not errors,(counts,errors)
+                before=lib.fixture_returned();old_counts=counts[:]
                 request({"dst":"fixture","src":"rtsp://fixture:fixture-pass-14@127.0.0.1:18554/sub#backchannel=0&media=audio"},"POST")
                 deadline=time.monotonic()+8
-                while time.monotonic()<deadline and lib.fixture_returned()<before+3200:
+                while time.monotonic()<deadline and not errors:
+                    if lib.fixture_returned()>=before+3200 and all(counts[i]>=old_counts[i]+5 for i in range(2)):break
                     time.sleep(.1)
                 received=lib.fixture_returned()-before
-                assert received>=3200,received
-                rtsp("GET_PARAMETER",url,5,"Session: "+session+"\r\nContent-Length: 0\r\n")
-                print("PASS actual go2rtc 1.9.14: PCMU backchannel negotiated and",received,"synthetic bytes reached speaker queue while live restream was connected",flush=True)
-            finally:sock.close()
+                assert received>=3200 and not errors,(received,errors)
+                assert all(counts[i]>=old_counts[i]+5 for i in range(2)),(counts,old_counts)
+                print("PASS actual go2rtc 1.9.14: PCMU backchannel negotiated and",received,"synthetic bytes reached speaker queue; video/audio packets continued",counts[0]-old_counts[0],counts[1]-old_counts[1],flush=True)
+            finally:
+                stop.set();sock.close();reader.join(timeout=2)
     except Exception:
         if log:
             log.flush();log.seek(0)
