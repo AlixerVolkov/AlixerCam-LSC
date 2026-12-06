@@ -41,3 +41,5 @@ jobs:
           python3 experimental/test_tls_preflight.py ./session-host
           sh -n experimental/config-runtime.sh
           python3 experimental/test_runtime.py
+          sh -n experimental/boot-tls.sh
+          python3 experimental/test_boot_tls.py
