@@ -1,0 +1,28 @@
+name: OTA6 laboratory
+on:
+  push:
+    branches: [ota6-local]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm-lab:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross compiler and emulator
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi qemu-user
+      - name: Repository regression tests
+        run: python3 -m unittest discover -s tests
+      - name: Compile ARMv5TE ABI probe
+        run: |
+          mkdir -p out
+          printf '#include <stdio.h>\nint main(void){puts("AlixerCam ARMv5TE laboratory probe");return 0;}\n' > out/probe.c
+          arm-linux-gnueabi-gcc -march=armv5te -mfloat-abi=soft -Os -static out/probe.c -o out/arm-probe
+          arm-linux-gnueabi-readelf -h -A out/arm-probe > out/abi.txt
+          qemu-arm -cpu arm926 out/arm-probe
+          sha256sum out/arm-probe > out/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ota6-arm-lab-not-firmware
+          path: out/
