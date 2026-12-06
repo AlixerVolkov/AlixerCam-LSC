@@ -20,7 +20,7 @@ jobs:
           python3 experimental/test_tls_probe.py ./probe-host
           gcc -Os -Wall -Wextra -I mbedtls-3.6.8/include experimental/mqtt_tls_publish.c -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o publish-host
           python3 experimental/test_tls_publish.py ./publish-host
-          gcc -Os -Wall -Wextra -I mbedtls-3.6.8/include experimental/mqtt_tls_session.c -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o session-host
+          gcc -DLSC_TEST_BUILD -Os -Wall -Wextra -I mbedtls-3.6.8/include experimental/mqtt_tls_session.c -L build/library -lmbedtls -lmbedx509 -lmbedcrypto -o session-host
           python3 experimental/test_tls_session.py ./session-host
           python3 experimental/test_tls_discovery.py ./session-host
           sh -n experimental/supervise-session.sh
@@ -44,3 +44,5 @@ jobs:
           sh -n experimental/boot-tls.sh
           python3 experimental/test_boot_tls.py
           python3 experimental/test_tls_controls.py ./session-host
+          sh -n experimental/legacy-state.sh
+          python3 experimental/test_legacy_discovery.py ./session-host
