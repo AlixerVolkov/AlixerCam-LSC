@@ -1,0 +1,62 @@
+#!/bin/sh
+# One command vocabulary for local, authenticated HTTPS and MQTT callers.
+set -eu
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+umask 077
+S=/tmp/lsc/state
+P=/usr/local/lsc/bin/lsc-ptz
+[ "$(id -u)" = 0 ] && [ -d "$S" ] && [ "$#" = 2 ] || exit 2
+cmd=$1 val=$2
+queue() {
+    [ ! -e /tmp/alixer-media-stop ] || exit 3
+    [ "$(cat "$S/media" 2>/dev/null)" = healthy ] || exit 3
+    tmp=$(mktemp "$S/.control.XXXXXX") || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' "$2" >"$tmp"
+    mv -f "$tmp" "$S/$1"
+}
+network_ptz() {
+    [ -f "$S/ptz-calibrated" ] && [ ! -L "$S/ptz-calibrated" ] &&
+    [ -f "$S/ptz-network-enable" ] && [ ! -L "$S/ptz-network-enable" ] &&
+    [ ! -e /tmp/alixer-media-stop ]
+}
+case "$cmd" in
+    vision)
+        case "$val" in day|ir|color|auto|manual) ;; *) exit 2;; esac
+        queue night-mode.request "$val";;
+    white_light)
+        case "$val" in ON|OFF) ;; *) exit 2;; esac
+        queue white-light.request "$val";;
+    white_light/brightness)
+        case "$val" in ''|*[!0-9]*) exit 2;; esac
+        [ "${#val}" -le 3 ] && [ "$val" -le 100 ] || exit 2
+        queue white-light.request "$val";;
+    status_led)
+        case "$val" in ON) n=1;; OFF) n=0;; *) exit 2;; esac
+        printf 'none\n' >/sys/class/leds/state_led/trigger
+        printf '%s\n' "$n" >/sys/class/leds/state_led/brightness;;
+    ptz)
+        case "$val" in
+            stop) exec "$P" stop;;
+            left|right|up|down) network_ptz || exit 4;;
+            *) exit 2;;
+        esac
+        case "$val" in
+            left) exec "$P" jog pan 32;;
+            right) exec "$P" jog pan -32;;
+            up) exec "$P" jog tilt 32;;
+            down) exec "$P" jog tilt -32;;
+        esac;;
+    home)
+        [ "$val" = 1 ] && network_ptz || exit 4
+        exec "$P" home;;
+    preset)
+        network_ptz || exit 4
+        case "$val" in
+            save[1-4]) exec "$P" preset-save "${val#save}";;
+            go[1-4]) exec "$P" preset-goto "${val#go}";;
+            delete[1-4]) exec "$P" preset-delete "${val#delete}";;
+            *) exit 2;;
+        esac;;
+    *) exit 2;;
+esac
