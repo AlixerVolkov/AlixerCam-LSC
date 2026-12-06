@@ -2,7 +2,7 @@ name: OTA10 integrated hardware candidate
 on:
   push:
     branches: [ota6-local]
-    paths: ['.github/workflows/ota10-arm.yml']
+    paths: ['.github/workflows/ota10-arm.yml','experimental/ota10/**']
   workflow_dispatch:
 permissions:
   contents: read
