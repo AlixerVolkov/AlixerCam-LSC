@@ -10,9 +10,9 @@ cmd=$1 val=$2
 queue() {
     [ ! -e /tmp/alixer-media-stop ] || exit 3
     [ "$(cat "$S/media" 2>/dev/null)" = healthy ] || exit 3
-    tmp=$(mktemp "$S/.control.XXXXXX") || exit 1
+    tmp="$S/.control.$"
+    (set -C; printf '%s\n' "$2" >"$tmp") || exit 1
     trap 'rm -f "$tmp"' EXIT
-    printf '%s\n' "$2" >"$tmp"
     mv -f "$tmp" "$S/$1"
 }
 network_ptz() {
@@ -58,5 +58,26 @@ case "$cmd" in
             delete[1-4]) exec "$P" preset-delete "${val#delete}";;
             *) exit 2;;
         esac;;
+    audio)
+        case "$val" in
+            mic-on|mic-off) flag=/etc/config/alixer-audio-enable;;
+            speaker-on|speaker-off) flag=/etc/config/alixer-speaker-enable;;
+            *) exit 2;;
+        esac
+        [ ! -e /tmp/alixer-media-stop ] || exit 3
+        [ ! -L "$flag" ] || exit 3
+        case "$val" in
+            *-off) rm -f "$flag";;
+            *-on)
+                [ ! -e "$flag" ] || exit 0
+                free=$(df -k /etc/config | awk 'NR==2{print $4}')
+                case "$free" in ''|*[!0-9]*) exit 3;; esac
+                [ "$free" -ge 32 ] || exit 3
+                tmp="$flag.new.$"
+                (set -C; printf '1\n' >"$tmp") || exit 1
+                trap 'rm -f "$tmp"' EXIT
+                mv -f "$tmp" "$flag";;
+        esac
+        sync;;
     *) exit 2;;
 esac
