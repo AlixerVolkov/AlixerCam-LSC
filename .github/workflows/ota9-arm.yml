@@ -1,0 +1,339 @@
+name: OTA9 ARM ISP laboratory
+on:
+  push:
+    branches: [ota6-local]
+    paths: ['.github/workflows/ota9-arm.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm-objects:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned toolchain and legacy host dependency
+        run: |
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/tuya/tuya-bsp-gpl-public-components/f95154a12f686d99eb5a88346a149044ca413782/arm-anykav500-linux-uclibcgnueabi.tar.gz -o toolchain.tar.gz
+          echo '8b6e50202fac502c4a8448d91fe3556a9fc9d4fceb99b2dae3163383428c5582  toolchain.tar.gz' | sha256sum -c
+          tar -xzf toolchain.tar.gz
+          curl -fsSL --retry 3 https://archive.debian.org/debian/pool/main/m/mpfr4/libmpfr4_3.1.5-1_amd64.deb -o mpfr.deb
+          echo '95730a4709b898ffaf677f9b3ab6f6ebef5a96866589a8cf5f775448b3413a98  mpfr.deb' | sha256sum -c
+          dpkg-deb -x mpfr.deb legacy-host
+          echo "LD_LIBRARY_PATH=$PWD/legacy-host/usr/lib/x86_64-linux-gnu" >> "$GITHUB_ENV"
+          echo "CROSS_GCC=$PWD/arm-anykav500-linux-uclibcgnueabi/arm-anykav500-linux-uclibcgnueabi/bin/arm-anykav500-linux-uclibcgnueabi-gcc" >> "$GITHUB_ENV"
+      - name: Verify compiler ABI
+        run: |
+          "$CROSS_GCC" --version
+          printf 'int main(void){return 0;}\n' > probe.c
+          "$CROSS_GCC" -march=armv5te -mfloat-abi=soft probe.c -o probe
+          readelf -h probe | grep 'soft-float ABI'
+          readelf -l probe | grep 'ld-uClibc.so.0'
+      - name: Compile pinned ipcd source to ARM objects
+        run: |
+          git clone --no-checkout https://github.com/michelostojski/ipcd.git ipcd
+          git -C ipcd checkout --detach 63e72fb0ac2ddc32f7a314d729d41cd60effd860
+          cd ipcd/src/ipcd
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/cap_pipeline.c")
+          s = p.read_text()
+          anchor = "extern int   ak_venc_get_attr"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, "extern int ak_venc_close(int handle_id);\nextern int ak_venc_release_stream(int handle_id, struct video_stream *vs);\n" + anchor)
+          old = '"/etc/config/isp_f37p_mipi_1lane_h3b.conf"'
+          assert s.count(old) == 1
+          s = s.replace(old, '"/etc/config/isp_sc2336_mipi_2lane_h3b.conf"')
+          # Never guess a DMA reservation on the LSC.
+          anchor = '    fprintf(stderr, "[mem] DT dma_reserved'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '    if (!res || sizes[pick].venc + sizes[pick].vi > res) {\n        fprintf(stderr, "[mem] Unverified DMA reservation; refusing capture\\n");\n        return -1;\n    }\n' + anchor)
+          # SOI register operations are not valid for SC2336.
+          anchor = '    if (G_cfg.flip_en || G_cfg.mirror_en) {\n        int v = soi_sensor_flip_mirror'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '    if (0) {\n        int v = soi_sensor_flip_mirror')
+          p.write_text(s)
+          p = Path("Makefile")
+          s = p.read_text()
+          assert s.count("-lpthread -ldl -lm -lrt") == 1
+          p.write_text(s.replace("-lpthread -ldl -lm -lrt", "-lpthread -ldl -lm"))
+          p = Path("src/main.c")
+          s = p.read_text()
+          # This laboratory binary must never take ownership of networking.
+          a = s.index("    /* LEDs: clear initial state.")
+          b = s.index("    return 0;", a)
+          s = s[:a] + """    /* LSC media-only laboratory profile. No network management,
+               HTTP provisioning, GPIO control, or hardware watchdog. */
+              g_capture_cfg.feed_watchdog = 0;
+              g_capture_cfg.ir_enable = 0;
+              g_capture_cfg.flip_en = 0;
+              g_capture_cfg.mirror_en = 0;
+              stats_init();
+              if (capture_start(&g_capture_cfg) != 0) {
+                  fprintf(stderr, "LSC capture startup failed\\n");
+                  return 3;
+              }
+              stats_sampler_start();
+              while (g_run && capture_is_running()) sleep(2);
+              int failed = g_run ? 1 : 0;
+              stats_sampler_stop();
+              capture_stop();
+              return failed;
+          """ + s[b+len("    return 0;"):]
+          p.write_text(s)
+
+          # OTA8: restricted read-only ONVIF/HTTP, no network/IR/PTZ/audio ownership.
+          def replace(p, a, b):
+              s = p.read_text()
+              assert s.count(a) == 1, (p, a, s.count(a))
+              p.write_text(s.replace(a,b))
+          p = Path("src/main.c")
+          replace(p, "    stats_init();", """    stats_init();
+              auth_init();""")
+          replace(p, "    stats_sampler_start();\n    while", """    stats_sampler_start();
+              if (http_server_start(8080) == 0) onvif_wsd_start();
+              while""")
+          replace(p, "    int failed = g_run ? 1 : 0;\n    stats_sampler_stop();\n    capture_stop();", """    int failed = g_run ? 1 : 0;
+              onvif_wsd_stop();
+              http_server_stop();
+              stats_sampler_stop();
+              capture_stop();""")
+          p = Path("include/ipcd.h")
+          replace(p, '#define IPCD_VERSION "0.3.0"', '#define IPCD_VERSION "0.3.0-lsc-ota8"')
+          replace(p, '#define HTTP_PORT            80', '#define HTTP_PORT            8080')
+          p = Path("src/http_srv.c")
+          replace(p, '    sscanf(buf, "%7s %255s", method, path);', '''    if (sscanf(buf, "%7s %255s", method, path) != 2) goto done;
+              /* OTA8 never exposes the upstream web/Wi-Fi/config/talkback APIs. */
+              if (!((!strcmp(method,"GET") && !strcmp(path,"/snapshot.jpg")) ||
+                    (!strcmp(method,"POST") && (!strcmp(path,"/onvif/device_service") ||
+                                                 !strcmp(path,"/onvif/media_service"))))) {
+                  send_text(fd,404,"Not Found","not supported\\n");
+                  goto done;
+              }
+              if (content_len < 0 || (size_t)content_len >= sizeof(buf)-header_len) goto done;
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));''')
+          # Serialize small HTTP requests and ensure shutdown joins the in-flight handler.
+          s=p.read_text()
+          a=s.index("        pthread_t tid;\n        pthread_attr_t attr;",s.index("static void *accept_loop"))
+          b=s.index("\n    }\n    return NULL;",a)
+          p.write_text(s[:a]+"        handle_conn(cfd);"+s[b:])
+          p=Path("src/onvif.c")
+          for a,b in [
+              ('#define ONVIF_MFG          "ipcd"','#define ONVIF_MFG          "AlixerCam"'),
+              ('#define ONVIF_MODEL        "AK39EV330"','#define ONVIF_MODEL        "LSC3206233"'),
+              ('#define ONVIF_HARDWARE_ID  "ak39ev330-sc2331"','#define ONVIF_HARDWARE_ID  "ak39ev330-sc2336"'),
+              ('int gov = fps * 2;','int gov = fps;'),
+              ('codec_name, width, height, fps, kbps * 1000, gov,','codec_name, width, height, fps, kbps, gov,'),
+              ('v->width, v->height, v->fps, v->kbps * 1000, v->fps * 2,','v->width, v->height, v->fps, v->kbps, v->fps,')]:
+              replace(p,a,b)
+          s=p.read_text()
+          # Remove unsupported service and PTZ capability advertisements.
+          a=s.index('            "<tt:Events>"')
+          b=s.index('            "<tt:Media>"',a)
+          s=s[:a]+s[b:]
+          a=s.index('            "<tt:PTZ>"')
+          b=s.index('          "</tds:Capabilities>"',a)
+          s=s[:a]+s[b:]
+          s=s.replace('host, port, host, port, host, port,host, port);','host, port, host, port);',1)
+          a=s.index('          "<tds:Service>"\n            "<tds:Namespace>http://www.onvif.org/ver10/events/wsdl')
+          b=s.index('        "</tds:GetServicesResponse>"',a)
+          s=s[:a]+s[b:]
+          s=s.replace('host, port, host, port, host, port, host, port);','host, port, host, port);',1)
+          a=s.index('                    "<tt:PTZConfiguration')
+          b=s.index('        "</trt:%s>"',a)
+          s=s[:a]+s[b:]
+          # Never disclose plaintext credentials via GetStreamUri.
+          a=s.index('    char userpart[80] = {0};')
+          b=s.index('\n    int n = snprintf',a)
+          s=s[:a]+'    const char *userpart = "";'+s[b:]
+          # Expose only read-only operations; prevent PTZ/events dispatch even via device path.
+          a='    char host[80]; int port;\n    split_host(host_header, host, sizeof(host), &port);'
+          assert s.count(a)==1
+          s=s.replace(a,'''    static const char *allowed[] = {
+                  "GetSystemDateAndTime","GetDeviceInformation","GetCapabilities",
+                  "GetServices","GetScopes","GetUsers","GetProfiles","GetProfile",
+                  "GetVideoEncoderConfigurations","GetVideoEncoderConfiguration",
+                  "GetVideoEncoderConfigurationOptions","GetVideoSourceConfigurations",
+                  "GetVideoSourceConfiguration","GetVideoSources","GetStreamUri",
+                  "GetSnapshotUri","GetNetworkInterfaces","GetSystemUris",
+                  "GetServiceCapabilities","GetHostname","GetNTP","GetDNS",
+                  "GetNetworkProtocols","GetDiscoveryMode","GetNetworkDefaultGateway",
+                  "GetCertificates","GetCertificatesStatus",NULL
+              };
+              int supported=0;
+              for (int i=0; allowed[i]; i++) if (!strcmp(op,allowed[i])) supported=1;
+              if (!supported || (strcmp(service_path,"/onvif/device_service") &&
+                                 strcmp(service_path,"/onvif/media_service"))) {
+                  *out_len=emit_fault(out,cap,"Receiver:ActionNotSupported",op);
+                  return 0;
+              }
+          '''+a)
+          # Stable serial from local MAC, with no private data in source.
+          a='    int n = snprintf(out, cap,\n        SOAP_ENV_OPEN\n        "<tds:GetDeviceInformationResponse>"'
+          assert s.count(a)==1
+          s=s.replace(a,'''    char serial[24] = ONVIF_SERIAL;
+              FILE *mac=fopen("/sys/class/net/wlan0/address","r");
+              if(mac){ unsigned v[6]; if(fscanf(mac,"%2x:%2x:%2x:%2x:%2x:%2x",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5])==6)
+                  snprintf(serial,sizeof(serial),"%02x%02x%02x%02x%02x%02x",v[0],v[1],v[2],v[3],v[4],v[5]); fclose(mac); }
+          '''+a)
+          s=s.replace('ONVIF_SERIAL, ONVIF_HARDWARE_ID);','serial, ONVIF_HARDWARE_ID);',1)
+          p.write_text(s)
+          p=Path("src/onvif_wsd.c")
+          s=p.read_text().replace('http://%s:80/onvif/device_service','http://%s:8080/onvif/device_service').replace('name/AK39EV330','name/LSC3206233').replace('ak39ev330-sc2331','ak39ev330-sc2336')
+          a='    make_uuid(g_device_uuid);\n    read_device_mac();'
+          assert s.count(a)==1
+          s=s.replace(a,'''    read_device_mac();
+              unsigned m[6];
+              if (sscanf(g_device_mac,"%2x-%2x-%2x-%2x-%2x-%2x",&m[0],&m[1],&m[2],&m[3],&m[4],&m[5])==6 &&
+                  strcmp(g_device_mac,"00-00-00-00-00-00"))
+                  snprintf(g_device_uuid,sizeof(g_device_uuid),"a11ce800-3206-4233-8000-%02x%02x%02x%02x%02x%02x",m[0],m[1],m[2],m[3],m[4],m[5]);
+              else make_uuid(g_device_uuid);''')
+          p.write_text(s)
+          p=Path("src/auth.c")
+          # Digest binds the actual URI; no plaintext Basic RTSP fallback.
+          replace(p,'    (void)uri;','    if (!uri || strcmp(authz_uri, uri) != 0) return AUTH_FAIL;')
+          replace(p,'        return verify_basic(authz_value);','        return AUTH_FAIL;')
+
+          # Use the actual accepted local IP rather than trusting Host for XML URLs.
+          p=Path("src/http_srv.c")
+          s=p.read_text()
+          a=s.index('        char host_hdr[80];',s.index('else if (is_post && !strncmp(path, "/onvif/"'))
+          b=s.index('\n\n        /* Use a heap buffer',a)
+          s=s[:a]+'''        char host_hdr[80];
+              struct sockaddr_in local = {0};
+              socklen_t local_len = sizeof(local);
+              char local_ip[INET_ADDRSTRLEN];
+              if (getsockname(fd,(struct sockaddr *)&local,&local_len)!=0 ||
+                  !inet_ntop(AF_INET,&local.sin_addr,local_ip,sizeof(local_ip))) {
+                  send_text(fd,500,"ERR","local address unavailable\\n"); goto done;
+              }
+              snprintf(host_hdr,sizeof(host_hdr),"%s:8080",local_ip);'''+s[b:]
+          p.write_text(s)
+          p=Path("src/onvif.c")
+          s=p.read_text().replace('*port = 80;', '*port = 8080;').replace('<tt:Port>80</tt:Port>','<tt:Port>8080</tt:Port>')
+          p.write_text(s)
+          # Start the read-only server only once enabled streams have produced frames.
+          p=Path("src/main.c")
+          replace(p,'    if (http_server_start(8080) == 0) onvif_wsd_start();','''    for (int i=0; i<20 && g_run && capture_is_running(); i++) {
+                  struct stats_snapshot now;
+                  stats_get(&now);
+                  if ((!g_capture_cfg.enable_main || now.streams[0].total_frames>0) &&
+                      (!g_capture_cfg.enable_sub || now.streams[1].total_frames>0)) {
+                      if (http_server_start(8080)==0) onvif_wsd_start();
+                      break;
+                  }
+                  sleep(1);
+              }''')
+          # Avoid touching an uninitialized snapshot mutex, and use the SDK-assigned
+          # JPEG channel. Keep JPEG RAM bounded and release DMA promptly.
+          p=Path("src/snapshot.c")
+          replace(p,'    int              vi_chn_id;      /* set by snapshot_init */','    int              vi_chn_id;      /* set by snapshot_init */\n    int              jpeg_venc_id;')
+          s=p.read_text()
+          a=s.index('    /* Stash the active venc_id in shared state.')
+          b=s.index('    return 0;',a)
+          s=s[:a]+'    g_sn.jpeg_venc_id = venc_id;\n'+s[b:]
+          s=s.replace('SNAPSHOT_VENC_DST_TYPE,  SNAPSHOT_VENC_ID','SNAPSHOT_VENC_DST_TYPE,  g_sn.jpeg_venc_id').replace('SNAPSHOT_VENC_DST_TYPE, SNAPSHOT_VENC_ID','SNAPSHOT_VENC_DST_TYPE, g_sn.jpeg_venc_id').replace('ak_venc_close(SNAPSHOT_VENC_ID)','ak_venc_close(g_sn.jpeg_venc_id)').replace('ak_venc_release_stream(SNAPSHOT_VENC_ID, &vs)','ak_venc_release_stream(g_sn.jpeg_venc_id, &vs)')
+          s=s.replace('#define SNAPSHOT_TTL_MS         30000','#define SNAPSHOT_TTL_MS         5000')
+          s=s.replace('    pthread_mutex_lock(&g_sn.mtx);\n    int ok = (g_sn.state', '    if (g_sn.state == SN_STATE_UNINIT) return 0;\n    pthread_mutex_lock(&g_sn.mtx);\n    int ok = (g_sn.state')
+          s=s.replace('            jpeg_len = vs.len;','''            if (vs.len < 4 || vs.len > 1024*1024) {
+                      ak_venc_release_stream(g_sn.jpeg_venc_id,&vs);
+                      pthread_mutex_lock(&g_sn.mtx);
+                      return -1;
+                  }
+                  jpeg_len = vs.len;''')
+          p.write_text(s)
+          # OTA9: local, explicit ISP requests only. No automatic GPIO or PTZ.
+          p=Path("include/ipcd.h")
+          replace(p,'#define IPCD_VERSION "0.3.0-lsc-ota8"','#define IPCD_VERSION "0.3.0-lsc-ota9-isp-lab"')
+          p=Path("src/main.c")
+          replace(p,'#include <sys/wait.h>','#include <sys/wait.h>\n#include <sys/stat.h>\n#include <fcntl.h>')
+          helper=r'''
+          /* OEM ak_vi_switch_mode(dev, mode), ABI checked against LSC SDK.
+           * Local root-only, one-shot requests; no network endpoint and no boot switch. */
+          extern int ak_vi_switch_mode(unsigned int dev_id, int mode);
+          #define LSC_ISP_REQUEST "/tmp/lsc/state/isp-mode.request"
+          static void lsc_isp_poll(void)
+          {
+              char b[4];
+              struct stat st;
+              int fd=open(LSC_ISP_REQUEST,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+              if(fd<0) return;
+              if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_uid!=0 ||
+                 (st.st_mode&077)!=0 || st.st_nlink!=1 || st.st_size!=2) {
+                  close(fd);
+                  unlink(LSC_ISP_REQUEST);
+                  fprintf(stderr,"[lsc-isp] invalid request metadata\n");
+                  return;
+              }
+              ssize_t n=read(fd,b,sizeof(b));
+              close(fd);
+              if(unlink(LSC_ISP_REQUEST)!=0) return;
+              if(n!=2 || b[1]!='\n' || b[0]<'0' || b[0]>'2') {
+                  fprintf(stderr,"[lsc-isp] invalid mode\n");
+                  return;
+              }
+              int mode=b[0]-'0';
+              fprintf(stderr,"[lsc-isp] switching mode=%d\n",mode);
+              int rc=ak_vi_switch_mode(0,mode);
+              fprintf(stderr,"[lsc-isp] mode=%d sdk_rc=%d\n",mode,rc);
+          }
+          '''
+          replace(p,'/* IPCD_VERSION is defined in ipcd.h */',helper+'\n/* IPCD_VERSION is defined in ipcd.h */')
+          replace(p,'    stats_sampler_start();\n    for (int i=0;','    unlink(LSC_ISP_REQUEST);\n    stats_sampler_start();\n    for (int i=0;')
+          replace(p,'    while (g_run && capture_is_running()) sleep(2);','    while (g_run && capture_is_running()) {\n        lsc_isp_poll();\n        sleep(2);\n    }')
+          PY
+          make -j2 CROSS_GCC="$CROSS_GCC" src/{audio_in,audio_out,auth,button,cap_pipeline,cfgfile,dns_spoof,http_srv,ir,led,main,onvif_auth,onvif_events,onvif,onvif_ptz,onvif_wsd,ptz_motor,rtsp_server,snapshot,stats,timesync,web_assets,wifi_cfg,wifi_ctrl}.o
+          test "$(find src -maxdepth 1 -name '*.o' | wc -l)" -eq 24
+          readelf -h src/main.o | grep ARM
+      - name: Package relocatable objects for laboratory linking
+        run: |
+          mkdir -p out
+          cp ipcd/src/ipcd/src/*.o out/
+          git -C ipcd rev-parse HEAD > out/upstream-commit.txt
+          readelf -h -A out/main.o > out/abi.txt
+          (cd out && sha256sum *.o > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipcd-arm-objects-not-firmware
+          path: out/
+          if-no-files-found: error
+      - name: Link against pinned reference SDK (laboratory only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools
+          echo '1cdf95bc5305373e7a4da9c3751e25076f164c8d7882e1da0e429fe5ddf2e7f6  ipcd/firmware/dumps/appfs.img' | sha256sum -c
+          unsquashfs -no-xattrs -d reference-sdk ipcd/firmware/dumps/appfs.img lib
+          make -C ipcd/src/ipcd CROSS_GCC="$CROSS_GCC" LIB_DIR="$PWD/reference-sdk/lib" ipcd
+          mkdir -p link-report
+          readelf -h -A -l -d ipcd/src/ipcd/ipcd > link-report/elf.txt
+          readelf -Ws ipcd/src/ipcd/ipcd > link-report/symbols.txt
+          stat -c '%s bytes' ipcd/src/ipcd/ipcd > link-report/size.txt
+          sha256sum ipcd/src/ipcd/ipcd > link-report/SHA256SUMS
+          readelf -d ipcd/src/ipcd/ipcd | grep NEEDED
+          if readelf -d ipcd/src/ipcd/ipcd | grep -q 'Shared library: \[librt.so'; then echo 'Unexpected librt dependency'; exit 1; fi
+          cp ipcd/src/ipcd/ipcd link-report/ipcd-lab
+          git -C ipcd show HEAD:LICENSE > link-report/LICENSE
+          git -C ipcd diff > link-report/lsc-adaptation.patch
+      - name: Validate loader against byte-identical LSC runtime libraries
+        run: |
+          sudo apt-get install -y qemu-user
+          echo 'f917efe442a59f72d1540847c7ff8987f55d64ff7559a90f0ab8c7c4cf2629b9  ipcd/firmware/dumps/rootfs.img' | sha256sum -c
+          unsquashfs -no-xattrs -d reference-rootfs ipcd/firmware/dumps/rootfs.img lib
+          (
+            cd reference-rootfs/lib
+            printf '%s\n' \
+              '496a080356042ccbf27e34a2fde37bab5596d44ca3a3892e06d85b3414cf34d2  libuClibc-1.0.28.so' \
+              'a04076fd4e1dae430479c16d4f4418d69b7b4048962e6c3234d3c1eadc72b687  ld-uClibc-1.0.28.so' \
+              '93bc0c5664e8ff37dc3c8c630f6e36cd4077eabc2ad47a2c59006d9bd9583e12  libgcc_s.so.1' | sha256sum -c
+          )
+          mkdir -p lsc-runtime/lib
+          cp -a reference-rootfs/lib/{libuClibc-1.0.28.so,ld-uClibc-1.0.28.so,ld-uClibc.so.0,ld-uClibc.so.1,libc.so.0,libc.so.1,libgcc_s.so.1} lsc-runtime/lib/
+          cp -a reference-sdk/lib/*.so lsc-runtime/lib/
+          timeout 20s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" -E LD_LIBRARY_PATH="$PWD/lsc-runtime/lib" -E LD_BIND_NOW=1 ipcd/src/ipcd/ipcd --version > link-report/qemu-version.txt 2>&1 || { cat link-report/qemu-version.txt; exit 1; }
+          cat link-report/qemu-version.txt
+          timeout 20s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" -E LD_LIBRARY_PATH="$PWD/lsc-runtime/lib" -E LD_BIND_NOW=1 ipcd/src/ipcd/ipcd --help > link-report/qemu-help.txt 2>&1 || { cat link-report/qemu-help.txt; exit 1; }
+          grep -q 'sensor-cfg' link-report/qemu-help.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ota9-arm-isp-candidate
+          path: link-report/
+          if-no-files-found: error
