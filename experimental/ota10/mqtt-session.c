@@ -375,9 +375,26 @@ static int native_light(unsigned index,const char *value){
     }
     return en?0:write_value(LSC_PWM_PATH "/enable","1");
 }
+/* Vision and white PWM are serialized in the media owner, not the
+ * possibly long-running PTZ child. Requests are root-only and one-shot. */
+static int native_queue(unsigned index,const char *value){
+    const char *dst=index==5?"/tmp/lsc/state/night-mode.request":"/tmp/lsc/state/white-light.request";
+    char tmp[]="/tmp/lsc/state/.mqtt-control.XXXXXX",line[24],state[24];
+    if(access("/tmp/alixer-media-stop",F_OK)==0)return -1;
+    FILE *f=fopen("/tmp/lsc/state/media","r");if(!f)return -1;
+    int ready=fgets(state,sizeof(state),f)!=NULL&&!strcmp(state,"healthy\n");fclose(f);
+    if(!ready)return -1;
+    int fd=mkstemp(tmp);if(fd<0)return -1;
+    int n=snprintf(line,sizeof(line),"%s\n",value);
+    int ok=n>0&&n<(int)sizeof(line)&&write(fd,line,n)==n;
+    if(close(fd))ok=0;
+    if(ok&&rename(tmp,dst)==0)return 0;
+    unlink(tmp);return -1;
+}
 static int start_control(pid_t *worker,unsigned index,const unsigned char *p,size_t n) {
     char value[16]; pid_t pid;
     if(!control_value(index,p,n,value))return 0;
+    if(*worker>0){pid_t w=waitpid(*worker,NULL,WNOHANG);if(w==*worker||(w<0&&errno==ECHILD))*worker=0;}
     if(index==0&&!strcmp(value,"stop")&&*worker>0) {
         int f=open("/tmp/lsc/state/ptz-stop",O_WRONLY|O_CREAT|O_NOFOLLOW,0600);
         if(f>=0)close(f);
@@ -594,6 +611,7 @@ int main(int argc, char **argv) {
                 else
 #endif
                 if(command_index==2){if(native_light(command_index,value))fprintf(stderr,"Light command rejected by local hardware\n");else if(legacy)last_telemetry=0;}
+                else if(command_index==3||command_index==4||command_index==5){if(native_queue(command_index,value))fprintf(stderr,"Media control unavailable\n");else if(legacy)last_telemetry=0;}
                 else if(start_control(&worker,command_index,incoming+offset,received-offset)){r=-14;goto fail;}
             }
         }
