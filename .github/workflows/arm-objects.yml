@@ -75,6 +75,25 @@ jobs:
           cp ipcd/src/ipcd/ipcd link-report/ipcd-lab
           git -C ipcd show HEAD:LICENSE > link-report/LICENSE
           git -C ipcd diff > link-report/lsc-adaptation.patch
+      - name: Validate loader against byte-identical LSC runtime libraries
+        run: |
+          sudo apt-get install -y qemu-user
+          echo 'f917efe442a59f72d1540847c7ff8987f55d64ff7559a90f0ab8c7c4cf2629b9  ipcd/firmware/dumps/rootfs.img' | sha256sum -c
+          unsquashfs -no-xattrs -d reference-rootfs ipcd/firmware/dumps/rootfs.img lib
+          (
+            cd reference-rootfs/lib
+            printf '%s\n' \
+              '496a080356042ccbf27e34a2fde37bab5596d44ca3a3892e06d85b3414cf34d2  libuClibc-1.0.28.so' \
+              'a04076fd4e1dae430479c16d4f4418d69b7b4048962e6c3234d3c1eadc72b687  ld-uClibc-1.0.28.so' \
+              '93bc0c5664e8ff37dc3c8c630f6e36cd4077eabc2ad47a2c59006d9bd9583e12  libgcc_s.so.1' | sha256sum -c
+          )
+          mkdir -p lsc-runtime/lib
+          cp -a reference-rootfs/lib/{libuClibc-1.0.28.so,ld-uClibc-1.0.28.so,ld-uClibc.so.0,ld-uClibc.so.1,libc.so.0,libc.so.1,libgcc_s.so.1} lsc-runtime/lib/
+          cp -a reference-sdk/lib/*.so lsc-runtime/lib/
+          timeout 20s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" -E LD_LIBRARY_PATH="$PWD/lsc-runtime/lib" -E LD_BIND_NOW=1 ipcd/src/ipcd/ipcd --version > link-report/qemu-version.txt 2>&1 || { cat link-report/qemu-version.txt; exit 1; }
+          cat link-report/qemu-version.txt
+          timeout 20s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" -E LD_LIBRARY_PATH="$PWD/lsc-runtime/lib" -E LD_BIND_NOW=1 ipcd/src/ipcd/ipcd --help > link-report/qemu-help.txt 2>&1 || { cat link-report/qemu-help.txt; exit 1; }
+          grep -q 'sensor-cfg' link-report/qemu-help.txt
       - uses: actions/upload-artifact@v4
         with:
           name: ipcd-reference-link-report
