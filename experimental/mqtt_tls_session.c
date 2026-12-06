@@ -122,6 +122,75 @@ static int publish_memory(mbedtls_ssl_context *s,const char *topic) {
     snprintf(value,sizeof(value),"%lu",kb);
     return publish_text(s,topic,value,1);
 }
+/* Legacy identity: preserve discovery unique IDs and exact topic paths. */
+struct legacy_entity { const char *component,*id,*name,*state,*command,*extra; int actuator; };
+static const struct legacy_entity legacy_entities[]={
+ {"binary_sensor","rtsp","RTSP","status/rtsp",NULL,",\"payload_on\":\"ON\",\"payload_off\":\"OFF\"",0},
+ {"binary_sensor","onvif","ONVIF","status/onvif",NULL,",\"payload_on\":\"ON\",\"payload_off\":\"OFF\"",0},
+ {"binary_sensor","wsd","WS Discovery","status/wsd",NULL,",\"payload_on\":\"ON\",\"payload_off\":\"OFF\"",0},
+ {"sensor","ip","IP","status/ip",NULL,"",0},
+ {"sensor","position","PTZ Position","ptz/position",NULL,"",0},
+ {"button","home","PTZ Home",NULL,"cmd/home",",\"payload_press\":\"1\"",1},
+ {"button","left","PTZ Left",NULL,"cmd/ptz",",\"payload_press\":\"left\"",1},
+ {"button","right","PTZ Right",NULL,"cmd/ptz",",\"payload_press\":\"right\"",1},
+ {"button","up","PTZ Up",NULL,"cmd/ptz",",\"payload_press\":\"up\"",1},
+ {"button","down","PTZ Down",NULL,"cmd/ptz",",\"payload_press\":\"down\"",1},
+ {"switch","status_led","LED Estado","status/status_led","cmd/status_led",",\"payload_on\":\"ON\",\"payload_off\":\"OFF\"",1},
+ {"light","white_light","Luz Blanca","status/white_light","cmd/white_light",",\"payload_on\":\"ON\",\"payload_off\":\"OFF\",\"brightness_scale\":100",1}
+};
+static int publish_legacy_discovery(mbedtls_ssl_context *s,const char *id,const char *base,const char *availability,int controls){
+    size_t i;
+    for(i=0;i<sizeof(legacy_entities)/sizeof(legacy_entities[0]);i++){
+        const struct legacy_entity *e=&legacy_entities[i];
+        char topic[200],json[2048],state[650]="",cmd[650]="",brightness[1300]="";
+        int k;
+        if(e->actuator&&!controls)continue;
+        if(e->state){k=snprintf(state,sizeof(state),",\"state_topic\":\"%s/%s\"",base,e->state);if(k<0||(size_t)k>=sizeof(state))return -1;}
+        if(e->command){k=snprintf(cmd,sizeof(cmd),",\"command_topic\":\"%s/%s\"",base,e->command);if(k<0||(size_t)k>=sizeof(cmd))return -1;}
+        if(!strcmp(e->id,"white_light")){
+            k=snprintf(brightness,sizeof(brightness),",\"brightness_command_topic\":\"%s/cmd/white_light/brightness\",\"brightness_state_topic\":\"%s/status/white_light/brightness\"",base,base);
+            if(k<0||(size_t)k>=sizeof(brightness))return -1;
+        }
+        k=snprintf(topic,sizeof(topic),"homeassistant/%s/%s/%s/config",e->component,id,e->id);
+        if(k<0||(size_t)k>=sizeof(topic))return -1;
+        k=snprintf(json,sizeof(json),"{\"name\":\"%s\",\"unique_id\":\"%s_%s\",\"availability_topic\":\"%s\",\"payload_available\":\"ON\",\"payload_not_available\":\"OFF\",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"LSC 3206233\",\"manufacturer\":\"LSC\",\"model\":\"3206233\"}%s%s%s%s}",e->name,id,e->id,availability,id,state,cmd,brightness,e->extra);
+        if(k<0||(size_t)k>=sizeof(json)||publish_text(s,topic,json,1))return -1;
+    }
+    return 0;
+}
+static int publish_legacy_states(mbedtls_ssl_context *s,const char *base){
+    const char *script="/usr/local/lsc/scripts/legacy-state.sh";
+    const char *fixture=getenv("LSC_TEST_STATE_SCRIPT");
+    FILE *f;char line[180],topic[MAX_FIELD+1];int failed=0;
+    /* Fixed local command; fixture override is restricted to test builds. */
+#ifdef LSC_TEST_BUILD
+    if(fixture&&*fixture)script=fixture;
+#else
+    (void)fixture;
+#endif
+    f=popen(script,"r");if(!f)return -1;
+    while(fgets(line,sizeof(line),f)){
+        char *val=strchr(line,'=');size_t n;int k;
+        if(!val)continue;
+        *val++=0;n=strlen(val);
+        if(!n||val[n-1]!='\n')continue;
+        val[--n]=0;
+        if(!strcmp(line,"status/rtsp")||!strcmp(line,"status/onvif")||!strcmp(line,"status/wsd")||!strcmp(line,"status/events")||!strcmp(line,"status/status_led")||!strcmp(line,"status/white_light")){
+            if(strcmp(val,"ON")&&strcmp(val,"OFF"))continue;
+        }else if(!strcmp(line,"status/ip")){
+            if(!n||n>15||strspn(val,"0123456789.")!=n)continue;
+        }else if(!strcmp(line,"ptz/position")){
+            if(!n||n>40||strspn(val,"0123456789,-")!=n)continue;
+        }else if(!strcmp(line,"status/white_light/brightness")){
+            if(!n||n>3||strspn(val,"0123456789")!=n||atoi(val)>100)continue;
+        }else continue;
+        k=snprintf(topic,sizeof(topic),"%s/%s",base,line);
+        if(k<0||(size_t)k>=sizeof(topic)||publish_text(s,topic,val,1)){failed=1;break;}
+    }
+    if(pclose(f)!=0)fprintf(stderr,"Some local states unavailable\n");
+    return failed?-1:0;
+}
+
 /* Exact topics only, no shell interpolation, one bounded hardware worker. */
 static const char *control_names[]={"ptz","home","status_led","white_light","white_light/brightness"};
 #define CONTROL_COUNT 5
@@ -166,6 +235,8 @@ int main(int argc, char **argv) {
     int check_only=argc==10 && !strcmp(argv[9],"--check");
     int diagnostic=argc==10 && !check_only;
     int controls=!check_only && getenv("LSC_CONTROL_ENABLE") && !strcmp(getenv("LSC_CONTROL_ENABLE"),"1");
+    int legacy=diagnostic && getenv("LSC_LEGACY_ENABLE") && !strcmp(getenv("LSC_LEGACY_ENABLE"),"1");
+    char legacy_base[MAX_FIELD+1];
     char control_topics[CONTROL_COUNT][MAX_FIELD+1];
     pid_t worker=0;
     char telemetry[MAX_FIELD+1], discovery[160], config[2048];
@@ -204,6 +275,10 @@ int main(int argc, char **argv) {
         if(!safe_id(argv[9]) || strpbrk(argv[7],"\\\"") ||
             len<=tail || strcmp(argv[7]+len-tail,suffix)) {
             fprintf(stderr,"Diagnostic requires safe device ID and BASE/status/online\n"); return 2;
+        }
+        if(legacy){
+            if(len-tail>128 || strspn(argv[7],"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/-")!=len)return 2;
+            memcpy(legacy_base,argv[7],len-tail);legacy_base[len-tail]=0;
         }
         k=snprintf(telemetry,sizeof(telemetry),"%.*s/status/uptime",(int)(len-tail),argv[7]);
         if(k<0 || (size_t)k>=sizeof(telemetry)) return 2;
@@ -287,6 +362,7 @@ int main(int argc, char **argv) {
         alarm(20);
         if(publish_text(&ssl,discovery,config,1) || publish_uptime(&ssl,telemetry) ||
             publish_text(&ssl,memory_discovery,memory_config,1) || publish_memory(&ssl,memory)) { r=-13; goto fail; }
+        if(legacy && (publish_legacy_discovery(&ssl,argv[9],legacy_base,argv[7],controls) || publish_legacy_states(&ssl,legacy_base))){r=-15;goto fail;}
         last_telemetry=last_ping;
     }
     puts("MQTT session online"); fflush(stdout);
@@ -303,6 +379,7 @@ int main(int argc, char **argv) {
         }
         if(diagnostic && now-last_telemetry>=30) {
             if(publish_uptime(&ssl,telemetry) || publish_memory(&ssl,memory)) { r=-13; goto fail; }
+            if(legacy && worker==0 && publish_legacy_states(&ssl,legacy_base)){r=-15;goto fail;}
             last_telemetry=now;
         }
         r=recv_packet(&ssl,&type,incoming,&received);
