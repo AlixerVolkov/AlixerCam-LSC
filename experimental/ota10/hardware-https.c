@@ -101,12 +101,12 @@ static int page(mbedtls_ssl_context *s,const char *path){
     return bad?msg(s,"503 Service Unavailable","Hardware UI unavailable\n"):reply(s,"200 OK","text/html; charset=utf-8",b,n,0);
 }
 static int status(mbedtls_ssl_context *s){
-    char vision[32],policy[32],media[40],speaker[32],b[1024];
-    state(S "night-mode",vision,sizeof(vision));state(S "night-mode-policy",policy,sizeof(policy));state(S "media",media,sizeof(media));state(S "speaker-state",speaker,sizeof(speaker));
+    char vision[32],policy[32],media[40],speaker[32],mic[32],b[1024];
+    state(S "night-mode",vision,sizeof(vision));state(S "night-mode-policy",policy,sizeof(policy));state(S "media",media,sizeof(media));state(S "speaker-state",speaker,sizeof(speaker));state(S "microphone-state",mic,sizeof(mic));
     int pwm=number("/sys/class/pwm/pwmchip0/pwm0/enable",1);
     int duty=number("/sys/class/pwm/pwmchip0/pwm0/duty_cycle",1000000);
-    int n=snprintf(b,sizeof(b),"{\"media\":\"%s\",\"vision\":\"%s\",\"policy\":\"%s\",\"speaker\":\"%s\",\"adc\":%d,\"blue\":%d,\"ir\":%d,\"white\":%d,\"brightness\":%d,\"ptz_calibrated\":%s,\"ptz_network\":%s,\"ptz_moving\":%s,\"microphone_enabled\":%s,\"speaker_enabled\":%s,\"presets\":[%s,%s,%s,%s]}\n",
-      media,vision,policy,speaker,number("/sys/bus/iio/devices/iio:device0/in_voltage0_raw",4095),
+    int n=snprintf(b,sizeof(b),"{\"media\":\"%s\",\"vision\":\"%s\",\"policy\":\"%s\",\"speaker\":\"%s\",\"microphone\":\"%s\",\"adc\":%d,\"blue\":%d,\"ir\":%d,\"white\":%d,\"brightness\":%d,\"ptz_calibrated\":%s,\"ptz_network\":%s,\"ptz_moving\":%s,\"microphone_enabled\":%s,\"speaker_enabled\":%s,\"presets\":[%s,%s,%s,%s]}\n",
+      media,vision,policy,speaker,mic,number("/sys/bus/iio/devices/iio:device0/in_voltage0_raw",4095),
       number("/sys/class/leds/state_led/brightness",255),number("/sys/class/leds/ir_led/brightness",255),pwm,pwm==0?0:duty<0?-1:duty>=990000?100:duty/10000,
       flag(S "ptz-calibrated")?"true":"false",flag(S "ptz-network-enable")?"true":"false",flag(S "ptz-moving")?"true":"false",
       flag("/etc/config/alixer-audio-enable")?"true":"false",flag("/etc/config/alixer-speaker-enable")?"true":"false",
@@ -117,6 +117,7 @@ static int match(const char *v,const char *allowed){
     size_t n=strlen(v);const char *p=allowed;while(*p){const char *e=strchr(p,'|');if(!e)e=p+strlen(p);if((size_t)(e-p)==n&&!memcmp(p,v,n))return 1;p=*e?e+1:e;}return 0;
 }
 static int command_ok(const char *k,const char *v){
+    if(!strcmp(k,"audio"))return match(v,"mic-on|mic-off|speaker-on|speaker-off");
     if(!strcmp(k,"vision"))return match(v,"day|ir|color|auto|manual");
     if(!strcmp(k,"status_led")||!strcmp(k,"white_light"))return match(v,"ON|OFF");
     if(!strcmp(k,"white_light/brightness"))return strlen(v)>=1&&strlen(v)<=3&&strspn(v,"0123456789")==strlen(v)&&atoi(v)<=100;
