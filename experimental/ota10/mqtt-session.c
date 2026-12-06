@@ -142,6 +142,17 @@ static const struct legacy_entity legacy_entities[]={
  {"button","up","PTZ Up",NULL,"cmd/ptz",",\"payload_press\":\"up\"",1},
  {"button","down","PTZ Down",NULL,"cmd/ptz",",\"payload_press\":\"down\"",1},
  {"sensor","night_mode","Vision nocturna","status/night_mode",NULL,"",0},
+ {"sensor","vision_policy","Politica de vision","status/vision_policy",NULL,"",0},
+ {"binary_sensor","ptz_moving","PTZ en movimiento","status/ptz_moving",NULL,",\"payload_on\":\"ON\",\"payload_off\":\"OFF\"",0},
+ {"button","ptz_stop","PTZ Stop",NULL,"cmd/ptz",",\"payload_press\":\"stop\"",1},
+ {"button","preset_save1","Guardar preset 1",NULL,"cmd/preset",",\"payload_press\":\"save1\"",1},
+ {"button","preset_save2","Guardar preset 2",NULL,"cmd/preset",",\"payload_press\":\"save2\"",1},
+ {"button","preset_save3","Guardar preset 3",NULL,"cmd/preset",",\"payload_press\":\"save3\"",1},
+ {"button","preset_save4","Guardar preset 4",NULL,"cmd/preset",",\"payload_press\":\"save4\"",1},
+ {"button","preset_go1","Ir a preset 1",NULL,"cmd/preset",",\"payload_press\":\"go1\"",1},
+ {"button","preset_go2","Ir a preset 2",NULL,"cmd/preset",",\"payload_press\":\"go2\"",1},
+ {"button","preset_go3","Ir a preset 3",NULL,"cmd/preset",",\"payload_press\":\"go3\"",1},
+ {"button","preset_go4","Ir a preset 4",NULL,"cmd/preset",",\"payload_press\":\"go4\"",1},
  {"sensor","ambient_raw","Luminosidad ADC","status/ambient_raw",NULL,"",0},
  {"binary_sensor","ptz_calibrated","PTZ calibrado","status/ptz_calibrated",NULL,",\"payload_on\":\"ON\",\"payload_off\":\"OFF\"",0},
  {"binary_sensor","ir_led","Infrarrojos","status/ir_led",NULL,",\"payload_on\":\"ON\",\"payload_off\":\"OFF\"",0},
@@ -256,6 +267,16 @@ static int publish_legacy_states(mbedtls_ssl_context *s,const char *base){
     struct stat mark;
     int calibrated=lstat("/tmp/lsc/state/ptz-calibrated",&mark)==0 && S_ISREG(mark.st_mode) && mark.st_uid==0 && !(mark.st_mode&077);
     if(native_publish(s,base,"status/ptz_calibrated",calibrated?"ON":"OFF"))return -1;
+    int moving=lstat("/tmp/lsc/state/ptz-moving",&mark)==0 && S_ISREG(mark.st_mode) && mark.st_uid==0;
+    if(native_publish(s,base,"status/ptz_moving",moving?"ON":"OFF"))return -1;
+    FILE *policy=fopen("/tmp/lsc/state/night-mode-policy","r");
+    if(policy){
+        if(fgets(val,sizeof(val),policy)){val[strcspn(val,"\r\n")]=0;
+            if(!strcmp(val,"manual")||!strcmp(val,"auto"))
+                if(native_publish(s,base,"status/vision_policy",val)){fclose(policy);return -1;}
+        }
+        fclose(policy);
+    }
     FILE *mode=fopen("/tmp/lsc/state/night-mode","r");
     if(mode){
         if(fgets(val,sizeof(val),mode)){val[strcspn(val,"\r\n")]=0;
@@ -272,7 +293,7 @@ static int publish_legacy_states(mbedtls_ssl_context *s,const char *base){
     if(calibrated&&!motor_position(LSC_MOTOR0_POS,&pan)&&!motor_position(LSC_MOTOR1_POS,&tilt)){
         snprintf(val,sizeof(val),"%ld,%ld",pan,tilt);
         if(native_publish(s,base,"ptz/position",val))return -1;
-    }
+    }else if(native_publish(s,base,"ptz/position","unknown"))return -1;
     for(i=0;i<3;i++){
         st=port_state(i==2?"/proc/net/udp":"/proc/net/tcp",ports[i],i==2?7:10);
         if(st>=0&&native_publish(s,base,names[i],st?"ON":"OFF"))return -1;
@@ -294,8 +315,8 @@ static int publish_legacy_states(mbedtls_ssl_context *s,const char *base){
 }
 
 /* Exact topics only, no shell interpolation, one bounded hardware worker. */
-static const char *control_names[]={"ptz","home","status_led","white_light","white_light/brightness","vision"};
-#define CONTROL_COUNT 6
+static const char *control_names[]={"ptz","home","status_led","white_light","white_light/brightness","vision","preset"};
+#define CONTROL_COUNT 7
 static int control_value(unsigned index,const unsigned char *p,size_t n,char value[16]) {
     size_t i; unsigned number=0;
     if(!n || n>=16 || memchr(p,0,n))return 0;
@@ -304,6 +325,9 @@ static int control_value(unsigned index,const unsigned char *p,size_t n,char val
       case 0: return !strcmp(value,"left")||!strcmp(value,"right")||!strcmp(value,"up")||!strcmp(value,"down")||!strcmp(value,"stop");
       case 1: return !strcmp(value,"1");
       case 2: case 3: return !strcmp(value,"ON")||!strcmp(value,"OFF");
+      case 6:
+        return (n==5&&!strncmp(value,"save",4)&&value[4]>='1'&&value[4]<='4')||
+               (n==3&&!strncmp(value,"go",2)&&value[2]>='1'&&value[2]<='4');
       case 5: return !strcmp(value,"day")||!strcmp(value,"ir")||!strcmp(value,"color")||!strcmp(value,"auto")||!strcmp(value,"manual");
       case 4:
         if(n>3)return 0;
@@ -352,7 +376,13 @@ static int native_light(unsigned index,const char *value){
 }
 static int start_control(pid_t *worker,unsigned index,const unsigned char *p,size_t n) {
     char value[16]; pid_t pid;
-    if(*worker>0 || !control_value(index,p,n,value))return 0;
+    if(!control_value(index,p,n,value))return 0;
+    if(index==0&&!strcmp(value,"stop")&&*worker>0) {
+        int f=open("/tmp/lsc/state/ptz-stop",O_WRONLY|O_CREAT|O_NOFOLLOW,0600);
+        if(f>=0)close(f);
+        return f<0?-1:0;
+    }
+    if(*worker>0)return 0;
     pid=fork();
     if(pid<0)return -1;
     if(pid==0){
@@ -527,7 +557,7 @@ int main(int argc, char **argv) {
             if(write_all(&ssl,ping,sizeof(ping))) { r=-5; goto fail; }
             ping_pending=1; last_ping=now;
         }
-        if(now-last_telemetry>=30 && diagnostic) {
+        if(now-last_telemetry>=10 && diagnostic) {
             long kb=available_kb();if(kb>=0&&kb<2048){fprintf(stderr,"Low memory: closing MQTT gracefully (%ld kB)\n",kb);break;}
             if(publish_uptime(&ssl,telemetry) || publish_memory(&ssl,memory)) { r=-13; goto fail; }
             if(legacy && worker==0 && publish_legacy_states(&ssl,legacy_base)){r=-15;goto fail;}
@@ -562,7 +592,7 @@ int main(int argc, char **argv) {
                 if(getenv("LSC_TEST_DISPATCH")){if(start_control(&worker,command_index,incoming+offset,received-offset)){r=-14;goto fail;}}
                 else
 #endif
-                if(command_index>=2&&command_index<=4){if(native_light(command_index,value))fprintf(stderr,"Light command rejected by local hardware\n");else if(legacy)last_telemetry=0;}
+                if(command_index==2){if(native_light(command_index,value))fprintf(stderr,"Light command rejected by local hardware\n");else if(legacy)last_telemetry=0;}
                 else if(start_control(&worker,command_index,incoming+offset,received-offset)){r=-14;goto fail;}
             }
         }
