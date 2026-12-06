@@ -92,7 +92,8 @@ jobs:
           replace(p, "    stats_sampler_start();\n    while", """    stats_sampler_start();
               if (http_server_start(8080) == 0) onvif_wsd_start();
               while""")
-          replace(p, "    stats_sampler_stop();\n    capture_stop();", """    onvif_wsd_stop();
+          replace(p, "    int failed = g_run ? 1 : 0;\n    stats_sampler_stop();\n    capture_stop();", """    int failed = g_run ? 1 : 0;
+              onvif_wsd_stop();
               http_server_stop();
               stats_sampler_stop();
               capture_stop();""")
