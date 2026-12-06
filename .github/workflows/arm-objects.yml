@@ -42,6 +42,28 @@ jobs:
           s = p.read_text()
           assert s.count("-lpthread -ldl -lm -lrt") == 1
           p.write_text(s.replace("-lpthread -ldl -lm -lrt", "-lpthread -ldl -lm"))
+          p = Path("src/main.c")
+          s = p.read_text()
+          # This laboratory binary must never take ownership of networking.
+          a = s.index("    /* LEDs: clear initial state.")
+          b = s.index("    return 0;", a)
+          s = s[:a] + """    /* LSC media-only laboratory profile. No network management,
+               HTTP provisioning, GPIO control, or hardware watchdog. */
+              g_capture_cfg.feed_watchdog = 0;
+              g_capture_cfg.ir_enable = 0;
+              stats_init();
+              if (capture_start(&g_capture_cfg) != 0) {
+                  fprintf(stderr, "LSC capture startup failed\\n");
+                  return 3;
+              }
+              stats_sampler_start();
+              while (g_run && capture_is_running()) sleep(2);
+              int failed = g_run ? 1 : 0;
+              stats_sampler_stop();
+              capture_stop();
+              return failed;
+          """ + s[b+len("    return 0;"):]
+          p.write_text(s)
           PY
           make -j2 CROSS_GCC="$CROSS_GCC" src/{audio_in,audio_out,auth,button,cap_pipeline,cfgfile,dns_spoof,http_srv,ir,led,main,onvif_auth,onvif_events,onvif,onvif_ptz,onvif_wsd,ptz_motor,rtsp_server,snapshot,stats,timesync,web_assets,wifi_cfg,wifi_ctrl}.o
           test "$(find src -maxdepth 1 -name '*.o' | wc -l)" -eq 24
