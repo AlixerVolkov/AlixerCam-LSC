@@ -87,12 +87,12 @@ jobs:
               assert s.count(a) == 1, (p, a, s.count(a))
               p.write_text(s.replace(a,b))
           p = Path("src/main.c")
-          replace(p, "              stats_init();", """              stats_init();
+          replace(p, "    stats_init();", """    stats_init();
               auth_init();""")
-          replace(p, "              stats_sampler_start();\n              while", """              stats_sampler_start();
+          replace(p, "    stats_sampler_start();\n    while", """    stats_sampler_start();
               if (http_server_start(8080) == 0) onvif_wsd_start();
               while""")
-          replace(p, "              stats_sampler_stop();\n              capture_stop();", """              onvif_wsd_stop();
+          replace(p, "    stats_sampler_stop();\n    capture_stop();", """    onvif_wsd_stop();
               http_server_stop();
               stats_sampler_stop();
               capture_stop();""")
