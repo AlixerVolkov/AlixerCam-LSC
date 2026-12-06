@@ -15,6 +15,14 @@ replace(p,'        /* Strip comments */','        if(lsc_credential_key(line,NUL
 replace(p,'fprintf(f, "http_pass     = %s\\n", g_http_pass);','fprintf(f, "http_pass=%s\\n", g_http_pass);')
 replace(p,'    snprintf(g_http_user, sizeof(g_http_user), "%s", user ? user : "");','    if((user && *user && !lsc_user_valid(user)) || (pass && *pass && !lsc_pass_valid(pass)) || (!!(user&&*user)!=!!(pass&&*pass))) return -1;\n    snprintf(g_http_user, sizeof(g_http_user), "%s", user ? user : "");')
 p=Path("src/main.c")
+replace(p,'    G.boot_time = time(NULL);',r'''    /* Read-only CLI introspection must work without hardware or CONFIG. */
+    if(argc==2 && (!strcmp(argv[1],"--version") || !strcmp(argv[1],"-v"))){
+        fprintf(stderr,"ipcd " IPCD_VERSION "\n");return 0;
+    }
+    if(argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))){
+        usage(argv[0]);return 0;
+    }
+    G.boot_time = time(NULL);''')
 replace(p,'    ipcd_cfg_load(&g_capture_cfg);','    if(ipcd_cfg_load(&g_capture_cfg)!=0){fprintf(stderr,"[cfg] invalid or unavailable credentials/configuration\\n");return 1;}')
 p=Path("include/ipcd.h")
 replace(p,'#define IPCD_VERSION "0.3.0-lsc-ota10-hardware"','#define IPCD_VERSION "0.3.0-lsc-ota11-auth"')
