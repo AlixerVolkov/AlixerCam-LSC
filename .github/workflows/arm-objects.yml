@@ -28,6 +28,21 @@ jobs:
           git clone --no-checkout https://github.com/michelostojski/ipcd.git ipcd
           git -C ipcd checkout --detach 63e72fb0ac2ddc32f7a314d729d41cd60effd860
           cd ipcd/src/ipcd
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/cap_pipeline.c")
+          s = p.read_text()
+          anchor = "extern int   ak_venc_get_attr"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, "extern int ak_venc_close(int handle_id);\nextern int ak_venc_release_stream(int handle_id, struct video_stream *vs);\n" + anchor)
+          old = '"/etc/config/isp_f37p_mipi_1lane_h3b.conf"'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, '"/etc/config/isp_sc2336_mipi_2lane_h3b.conf"'))
+          p = Path("Makefile")
+          s = p.read_text()
+          assert s.count("-lpthread -ldl -lm -lrt") == 1
+          p.write_text(s.replace("-lpthread -ldl -lm -lrt", "-lpthread -ldl -lm"))
+          PY
           make -j2 CROSS_GCC="$CROSS_GCC" src/{audio_in,audio_out,auth,button,cap_pipeline,cfgfile,dns_spoof,http_srv,ir,led,main,onvif_auth,onvif_events,onvif,onvif_ptz,onvif_wsd,ptz_motor,rtsp_server,snapshot,stats,timesync,web_assets,wifi_cfg,wifi_ctrl}.o
           test "$(find src -maxdepth 1 -name '*.o' | wc -l)" -eq 24
           readelf -h src/main.o | grep ARM
@@ -56,6 +71,10 @@ jobs:
           stat -c '%s bytes' ipcd/src/ipcd/ipcd > link-report/size.txt
           sha256sum ipcd/src/ipcd/ipcd > link-report/SHA256SUMS
           readelf -d ipcd/src/ipcd/ipcd | grep NEEDED
+          if readelf -d ipcd/src/ipcd/ipcd | grep -q 'Shared library: \[librt.so'; then echo 'Unexpected librt dependency'; exit 1; fi
+          cp ipcd/src/ipcd/ipcd link-report/ipcd-lab
+          git -C ipcd show HEAD:LICENSE > link-report/LICENSE
+          git -C ipcd diff > link-report/lsc-adaptation.patch
       - uses: actions/upload-artifact@v4
         with:
           name: ipcd-reference-link-report
