@@ -192,6 +192,55 @@ jobs:
           # Digest binds the actual URI; no plaintext Basic RTSP fallback.
           replace(p,'    (void)uri;','    if (!uri || strcmp(authz_uri, uri) != 0) return AUTH_FAIL;')
           replace(p,'        return verify_basic(authz_value);','        return AUTH_FAIL;')
+
+          # Use the actual accepted local IP rather than trusting Host for XML URLs.
+          p=Path("src/http_srv.c")
+          s=p.read_text()
+          a=s.index('        char host_hdr[80];',s.index('else if (is_post && !strncmp(path, "/onvif/"'))
+          b=s.index('\n\n        /* Use a heap buffer',a)
+          s=s[:a]+'''        char host_hdr[80];
+              struct sockaddr_in local = {0};
+              socklen_t local_len = sizeof(local);
+              char local_ip[INET_ADDRSTRLEN];
+              if (getsockname(fd,(struct sockaddr *)&local,&local_len)!=0 ||
+                  !inet_ntop(AF_INET,&local.sin_addr,local_ip,sizeof(local_ip))) {
+                  send_text(fd,500,"ERR","local address unavailable\\n"); goto done;
+              }
+              snprintf(host_hdr,sizeof(host_hdr),"%s:8080",local_ip);'''+s[b:]
+          p.write_text(s)
+          p=Path("src/onvif.c")
+          s=p.read_text().replace('*port = 80;', '*port = 8080;').replace('<tt:Port>80</tt:Port>','<tt:Port>8080</tt:Port>')
+          p.write_text(s)
+          # Start the read-only server only once enabled streams have produced frames.
+          p=Path("src/main.c")
+          replace(p,'    if (http_server_start(8080) == 0) onvif_wsd_start();','''    for (int i=0; i<20 && g_run && capture_is_running(); i++) {
+                  struct stats_snapshot now;
+                  stats_get(&now);
+                  if ((!g_capture_cfg.enable_main || now.streams[0].total_frames>0) &&
+                      (!g_capture_cfg.enable_sub || now.streams[1].total_frames>0)) {
+                      if (http_server_start(8080)==0) onvif_wsd_start();
+                      break;
+                  }
+                  sleep(1);
+              }''')
+          # Avoid touching an uninitialized snapshot mutex, and use the SDK-assigned
+          # JPEG channel. Keep JPEG RAM bounded and release DMA promptly.
+          p=Path("src/snapshot.c")
+          replace(p,'    int              vi_chn_id;      /* set by snapshot_init */','    int              vi_chn_id;      /* set by snapshot_init */\n    int              jpeg_venc_id;')
+          s=p.read_text()
+          a=s.index('    /* Stash the active venc_id in shared state.')
+          b=s.index('    return 0;',a)
+          s=s[:a]+'    g_sn.jpeg_venc_id = venc_id;\n'+s[b:]
+          s=s.replace('SNAPSHOT_VENC_DST_TYPE,  SNAPSHOT_VENC_ID','SNAPSHOT_VENC_DST_TYPE,  g_sn.jpeg_venc_id').replace('SNAPSHOT_VENC_DST_TYPE, SNAPSHOT_VENC_ID','SNAPSHOT_VENC_DST_TYPE, g_sn.jpeg_venc_id').replace('ak_venc_close(SNAPSHOT_VENC_ID)','ak_venc_close(g_sn.jpeg_venc_id)').replace('ak_venc_release_stream(SNAPSHOT_VENC_ID, &vs)','ak_venc_release_stream(g_sn.jpeg_venc_id, &vs)')
+          s=s.replace('#define SNAPSHOT_TTL_MS         30000','#define SNAPSHOT_TTL_MS         5000')
+          s=s.replace('    pthread_mutex_lock(&g_sn.mtx);\n    int ok = (g_sn.state', '    if (g_sn.state == SN_STATE_UNINIT) return 0;\n    pthread_mutex_lock(&g_sn.mtx);\n    int ok = (g_sn.state')
+          s=s.replace('            jpeg_len = vs.len;','''            if (vs.len < 4 || vs.len > 1024*1024) {
+                      ak_venc_release_stream(g_sn.jpeg_venc_id,&vs);
+                      pthread_mutex_lock(&g_sn.mtx);
+                      return -1;
+                  }
+                  jpeg_len = vs.len;''')
+          p.write_text(s)
           PY
           make -j2 CROSS_GCC="$CROSS_GCC" src/{audio_in,audio_out,auth,button,cap_pipeline,cfgfile,dns_spoof,http_srv,ir,led,main,onvif_auth,onvif_events,onvif,onvif_ptz,onvif_wsd,ptz_motor,rtsp_server,snapshot,stats,timesync,web_assets,wifi_cfg,wifi_ctrl}.o
           test "$(find src -maxdepth 1 -name '*.o' | wc -l)" -eq 24
