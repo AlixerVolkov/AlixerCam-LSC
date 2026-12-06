@@ -38,7 +38,16 @@ jobs:
           s = s.replace(anchor, "extern int ak_venc_close(int handle_id);\nextern int ak_venc_release_stream(int handle_id, struct video_stream *vs);\n" + anchor)
           old = '"/etc/config/isp_f37p_mipi_1lane_h3b.conf"'
           assert s.count(old) == 1
-          p.write_text(s.replace(old, '"/etc/config/isp_sc2336_mipi_2lane_h3b.conf"'))
+          s = s.replace(old, '"/etc/config/isp_sc2336_mipi_2lane_h3b.conf"')
+          # Never guess a DMA reservation on the LSC.
+          anchor = '    fprintf(stderr, "[mem] DT dma_reserved'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '    if (!res || sizes[pick].venc + sizes[pick].vi > res) {\n        fprintf(stderr, "[mem] Unverified DMA reservation; refusing capture\\n");\n        return -1;\n    }\n' + anchor)
+          # SOI register operations are not valid for SC2336.
+          anchor = '    if (G_cfg.flip_en || G_cfg.mirror_en) {\n        int v = soi_sensor_flip_mirror'
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, '    if (0) {\n        int v = soi_sensor_flip_mirror')
+          p.write_text(s)
           p = Path("Makefile")
           s = p.read_text()
           assert s.count("-lpthread -ldl -lm -lrt") == 1
@@ -52,6 +61,8 @@ jobs:
                HTTP provisioning, GPIO control, or hardware watchdog. */
               g_capture_cfg.feed_watchdog = 0;
               g_capture_cfg.ir_enable = 0;
+              g_capture_cfg.flip_en = 0;
+              g_capture_cfg.mirror_en = 0;
               stats_init();
               if (capture_start(&g_capture_cfg) != 0) {
                   fprintf(stderr, "LSC capture startup failed\\n");
