@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AlixerCam · Hardware</title>
+<style>
+:root{color-scheme:dark;--bg:#10151e;--card:#1b2432;--ink:#eef3ff;--muted:#a9b5c8;--accent:#78a9ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+main{max-width:980px;margin:auto;padding:20px}header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+h1{font-size:25px;margin:0}h2{font-size:18px;margin:0 0 12px}p,small{color:var(--muted);line-height:1.5}
+a{color:var(--accent)}section{background:var(--card);border:1px solid #334258;border-radius:12px;padding:16px;min-width:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(275px,1fr));gap:14px}
+button,input{font:inherit}button{border:1px solid #526783;background:#263a54;color:var(--ink);border-radius:8px;padding:9px 13px;cursor:pointer;margin:3px}
+button:hover{background:#355783}button:disabled{opacity:.45;cursor:default}button.stop{background:#712f3b}
+.bad{color:#ffb4b4}.info{color:var(--accent)}.stat{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:12px 0}
+.stat div{padding:10px;background:#141d2a;border-radius:8px}.stat b{display:block;color:var(--ink);font-size:18px}.stat small{font-size:12px}
+#log{min-height:44px;background:#141d2a;padding:12px;border-radius:8px;margin:14px 0;white-space:pre-wrap}
+.dpad{display:grid;grid-template-columns:repeat(3,60px);justify-content:center;gap:4px}.dpad button{margin:0}
+.preset{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0}.preset b{width:24px}
+input[type=range]{width:100%;accent-color:var(--accent)}
+</style>
+<main><header><div><h1>AlixerCam LSC</h1><p>OTA10 · Control local autenticado</p></div><a id="recovery" href="/">Recuperación / OTA</a></header>
+<div id="log" role="status">Conectando...</div>
+<div class="grid">
+<section><h2>Visión nocturna</h2><div class="stat"><div><small>Modo</small><b id="vision">—</b></div><div><small>Política</small><b id="policy">—</b></div><div><small>ADC</small><b id="adc">—</b></div><div><small>IR</small><b id="ir">—</b></div></div>
+<button data-k="vision" data-v="day">Día</button><button data-k="vision" data-v="ir">IR</button><button data-k="vision" data-v="color">Color</button><button data-k="vision" data-v="auto">Automático</button><button data-k="vision" data-v="manual">Manual</button>
+<p>La regulación manual de luz blanca desactiva el automático.</p></section>
+<section><h2>Iluminación</h2><p>LED azul de estado: <b id="blue">—</b></p><button data-k="status_led" data-v="ON">Encender</button><button data-k="status_led" data-v="OFF">Apagar</button>
+<p>Luz blanca: <b id="white">—</b></p><button data-k="white_light" data-v="ON">Encender</button><button data-k="white_light" data-v="OFF">Apagar</button><p><label for="brightness">Intensidad <span id="level">50%</span></label></p><input type="range" min="0" max="100" value="50" id="brightness"><button id="apply-light">Aplicar intensidad</button></section>
+<section><h2>Pan / Tilt</h2><p id="ptz-state">Sin referencia confirmada.</p><div class="dpad"><span></span><button data-k="ptz" data-v="up">↑</button><span></span><button data-k="ptz" data-v="left">←</button><button class="stop" data-k="ptz" data-v="stop">■</button><button data-k="ptz" data-v="right">→</button><span></span><button data-k="ptz" data-v="down">↓</button><span></span></div><button data-k="home" data-v="1">Centro</button><p>Calibración mecánica y autorización local obligatorias antes de controlar motores desde la red.</p></section>
+<section><h2>Presets</h2><div id="presets"></div><p>Cuatro posiciones en RAM. Se invalidan al recalibrar o reiniciar.</p></section>
+<section><h2>Audio</h2><p>Micrófono RTSP: <b id="mic">—</b></p><button data-k="audio" data-v="mic-on">Habilitar</button><button data-k="audio" data-v="mic-off">Deshabilitar</button>
+<p>La activación del micrófono requiere reiniciar el proceso multimedia o la cámara; desconexión de clientes antiguos al cambiar SDP.</p>
+<p>Altavoz: <b id="speaker">—</b></p><button data-k="audio" data-v="speaker-on">Habilitar</button><button data-k="audio" data-v="speaker-off">Deshabilitar</button><button id="test-tone">Tono de prueba</button><button id="talk">Hablar</button><button id="talk-stop" class="stop" disabled>Finalizar</button><small>Para hablar, el navegador debe confiar en el certificado HTTPS. Audio G.711 µ-law en paquetes de hasta 200 ms; candidato de laboratorio.</small></section>
+<section><h2>Estado multimedia</h2><div class="stat"><div><small>Servicio</small><b id="media">—</b></div><div><small>RTSP</small><b>8554</b></div></div><p>Vídeo RTSP principal y secundario, ONVIF y JPEG. El portal de recuperación es independiente.</p></section>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);let latest={},talking=false,ctx=null,stream=null,node=null,sink=null,pending=false;
+const old=new URL(location.href);old.port='8443';old.pathname='/';$('recovery').href=old.href;
+function log(t,bad=false){$('log').textContent=t;$('log').className=bad?'bad':'info'}
+async function cmd(k,v){try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'text/plain','X-Alixer-Action':'hardware'},body:k+' '+v,cache:'no-store',credentials:'same-origin'});log(await r.text(),!r.ok);await refresh()}catch(e){log('Error de comunicación',true)}}
+document.querySelectorAll('button[data-k]').forEach(b=>b.onclick=()=>cmd(b.dataset.k,b.dataset.v));
+for(let i=1;i<=4;i++){const d=document.createElement('div');d.className='preset';const b=document.createElement('b');b.textContent=i;d.append(b);for(const [v,t] of [['save','Guardar'],['go','Ir'],['delete','Borrar']]){const x=document.createElement('button');x.textContent=t;x.dataset.k='preset';x.dataset.v=v+i;x.onclick=()=>cmd('preset',v+i);d.append(x)}$('presets').append(d)}
+$('brightness').oninput=e=>$('level').textContent=e.target.value+'%';$('apply-light').onclick=()=>cmd('white_light/brightness',$('brightness').value);
+function on(v){return v<0?'Desconocido':v?'ON':'OFF'}
+async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store',credentials:'same-origin'});if(!r.ok){log(await r.text(),true);return}latest=await r.json();for(const id of ['vision','policy','adc','media'])$(id).textContent=latest[id];for(const id of ['blue','ir','white'])$(id).textContent=on(latest[id]);$('mic').textContent=(latest.microphone_enabled?'Configurado':'Desactivado')+' · '+latest.microphone;$('speaker').textContent=(latest.speaker_enabled?'Habilitado':'Deshabilitado')+' · '+latest.speaker;$('ptz-state').textContent=!latest.ptz_calibrated?'Sin calibrar':!latest.ptz_network?'Calibrado, red deshabilitada':latest.ptz_moving?'En movimiento':'Listo';document.querySelectorAll('button[data-k]').forEach(b=>{if(['ptz','home','preset'].includes(b.dataset.k)&&b.dataset.v!=='stop')b.disabled=!latest.ptz_calibrated||!latest.ptz_network||latest.ptz_moving||(b.dataset.k==='preset'&&b.dataset.v.startsWith('go')&&!latest.presets[Number(b.dataset.v.slice(-1))-1])});$('talk').disabled=talking||!latest.speaker_enabled;$('test-tone').disabled=talking||!latest.speaker_enabled;$('talk-stop').disabled=!talking}catch(e){log('Estado no disponible',true)}}
+function ulaw(s){let x=Math.max(-32635,Math.min(32635,Math.round(s*32767)));let sign=x<0?128:0;if(x<0)x=-x;x+=132;let exp=7;for(let mask=0x4000;exp>0&&!(x&mask);mask>>=1)exp--;return (~(sign|(exp<<4)|((x>>(exp+3))&15)))&255}
+async function sendAudio(b){if(pending)return;pending=true;try{const r=await fetch('/api/talkback',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Alixer-Action':'talkback'},body:b,cache:'no-store',credentials:'same-origin'});if(!r.ok&&r.status!==409)log(await r.text(),true)}catch(e){log('Audio: comunicación interrumpida',true)}finally{pending=false}}
+$('test-tone').onclick=()=>{const b=new Uint8Array(1600);for(let i=0;i<b.length;i++)b[i]=ulaw(.12*Math.sin(2*Math.PI*440*i/8000));sendAudio(b)};
+$('talk').onclick=async()=>{if(talking)return;try{stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});ctx=new AudioContext();await ctx.resume();const src=ctx.createMediaStreamSource(stream);node=ctx.createScriptProcessor(2048,1,1);sink=ctx.createGain();sink.gain.value=0;let phase=0,sum=0,count=0,packet=[];node.onaudioprocess=e=>{if(!talking)return;const x=e.inputBuffer.getChannelData(0);for(const v of x){sum+=v;count++;phase+=8000;if(phase>=ctx.sampleRate){phase-=ctx.sampleRate;packet.push(ulaw(sum/count));sum=0;count=0;if(packet.length===1600){sendAudio(Uint8Array.from(packet));packet=[]}}}};src.connect(node);node.connect(sink);sink.connect(ctx.destination);talking=true;refresh();log('Micrófono del navegador activo')}catch(e){stopTalk();log('Micrófono no disponible: comprueba permisos y certificado HTTPS',true)}};
+function stopTalk(){talking=false;if(node)node.disconnect();if(sink)sink.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)ctx.close();ctx=stream=node=sink=null;refresh()}
+$('talk-stop').onclick=stopTalk;window.addEventListener('pagehide',()=>{if(stream)stream.getTracks().forEach(t=>t.stop())});refresh();setInterval(refresh,2000);
+</script></html>
