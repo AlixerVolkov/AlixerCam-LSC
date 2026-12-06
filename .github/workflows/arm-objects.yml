@@ -43,3 +43,21 @@ jobs:
           name: ipcd-arm-objects-not-firmware
           path: out/
           if-no-files-found: error
+      - name: Link against pinned reference SDK (laboratory only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools
+          echo '1cdf95bc5305373e7a4da9c3751e25076f164c8d7882e1da0e429fe5ddf2e7f6  ipcd/firmware/dumps/appfs.img' | sha256sum -c
+          unsquashfs -no-xattrs -d reference-sdk ipcd/firmware/dumps/appfs.img lib
+          make -C ipcd/src/ipcd CROSS_GCC="$CROSS_GCC" LIB_DIR="$PWD/reference-sdk/lib" ipcd
+          mkdir -p link-report
+          readelf -h -A -l -d ipcd/src/ipcd/ipcd > link-report/elf.txt
+          readelf -Ws ipcd/src/ipcd/ipcd > link-report/symbols.txt
+          stat -c '%s bytes' ipcd/src/ipcd/ipcd > link-report/size.txt
+          sha256sum ipcd/src/ipcd/ipcd > link-report/SHA256SUMS
+          readelf -d ipcd/src/ipcd/ipcd | grep NEEDED
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipcd-reference-link-report
+          path: link-report/
+          if-no-files-found: error
