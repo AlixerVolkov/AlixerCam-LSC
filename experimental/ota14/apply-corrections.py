@@ -21,12 +21,13 @@ rep(p,"    fprintf(stderr, \"[vi] ready (main=%d sub=%d)\\n\",",r'''    fprintf(
 rep(p,"extern int   isp_get_flip_mirror(int dev_id, struct isp_flip_mirror_info *info);",r'''extern int   isp_get_flip_mirror(int dev_id, struct isp_flip_mirror_info *info);
 int lsc_orientation_apply(int flip,int mirror){
     if(flip<0||flip>1||mirror<0||mirror>1)return -1;
-    struct isp_flip_mirror_info want={flip,mirror},got={-1,-1};
+    /* OEM effect 8: mirror=bit 0 -> first word; flip=bit 1 -> second. */
+    struct isp_flip_mirror_info want={mirror,flip},got={-1,-1};
     int rc=isp_set_flip_mirror(0,&want);
     int rd=isp_get_flip_mirror(0,&got);
     fprintf(stderr,"[lsc-orientation] set=%d read=%d flip=%d mirror=%d requested=%d/%d\n",
-            rc,rd,got.flip_en,got.mirror_en,flip,mirror);
-    return rc||rd||got.flip_en!=flip||got.mirror_en!=mirror?-1:0;
+            rc,rd,got.mirror_en,got.flip_en,flip,mirror);
+    return rc||rd||got.mirror_en!=flip||got.flip_en!=mirror?-1:0;
 }''')
 p=Path("src/main.c")
 rep(p,"static int hw_apply(int mode)\n{",r'''static int orientation_flip,orientation_mirror,orientation_valid=1;
