@@ -326,9 +326,10 @@ jobs:
               const char *tmp="/tmp/lsc/state/night-mode.newstate";
               int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
               if(fd<0) return;
-              if(write(fd,s,strlen(s))==(ssize_t)strlen(s) && close(fd)==0)
-                  rename(tmp,"/tmp/lsc/state/night-mode");
-              else { close(fd); unlink(tmp); }
+              int ok=write(fd,s,strlen(s))==(ssize_t)strlen(s);
+              if(close(fd)!=0) ok=0;
+              if(ok) rename(tmp,"/tmp/lsc/state/night-mode");
+              else unlink(tmp);
           }
           static int hw_white(int enable)
           {
@@ -422,7 +423,7 @@ jobs:
           replace(p,'/* IPCD_VERSION is defined in ipcd.h */',helper+'\n/* IPCD_VERSION is defined in ipcd.h */')
           replace(p,'    auth_init();\n    if (capture_start','    auth_init();\n    int lsc_mic=hw_audio_start();\n    if (capture_start')
           replace(p,'        fprintf(stderr, "LSC capture startup failed\\n");','        if(lsc_mic) audio_in_shutdown();\n        fprintf(stderr, "LSC capture startup failed\\n");')
-          replace(p,'    unlink(LSC_ISP_REQUEST);','    unlink(LSC_ISP_REQUEST);\n    unlink(HW_REQ);\n    hw_status("manual\\n");')
+          replace(p,'    unlink(LSC_ISP_REQUEST);\n    stats_sampler_start();','    unlink(LSC_ISP_REQUEST);\n    unlink(HW_REQ);\n    hw_status("manual\\n");\n    stats_sampler_start();')
           replace(p,'        lsc_isp_poll();\n        sleep(2);','        if(!hw_auto) lsc_isp_poll();\n        hw_poll();\n        sleep(2);')
           replace(p,'    capture_stop();\n    return failed;','    hw_shutdown();\n    capture_stop();\n    if(lsc_mic) audio_in_shutdown();\n    return failed;')
           # No GPIO 1 fallback on LSC. Speaker remains disabled until its local test.
