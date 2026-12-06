@@ -31,3 +31,15 @@ jobs:
           make -j2 CROSS_GCC="$CROSS_GCC" src/{audio_in,audio_out,auth,button,cap_pipeline,cfgfile,dns_spoof,http_srv,ir,led,main,onvif_auth,onvif_events,onvif,onvif_ptz,onvif_wsd,ptz_motor,rtsp_server,snapshot,stats,timesync,web_assets,wifi_cfg,wifi_ctrl}.o
           test "$(find src -maxdepth 1 -name '*.o' | wc -l)" -eq 24
           readelf -h src/main.o | grep ARM
+      - name: Package relocatable objects for laboratory linking
+        run: |
+          mkdir -p out
+          cp ipcd/src/ipcd/src/*.o out/
+          git -C ipcd rev-parse HEAD > out/upstream-commit.txt
+          readelf -h -A out/main.o > out/abi.txt
+          (cd out && sha256sum *.o > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipcd-arm-objects-not-firmware
+          path: out/
+          if-no-files-found: error
