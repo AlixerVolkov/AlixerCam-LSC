@@ -11,6 +11,10 @@ run=/tmp/alixer-wifi
 [ "$(stat -c %a "$cfg")" = 600 ] || { echo 'Local WPA configuration must have mode 600' >&2; exit 3; }
 [ -x /usr/share/udhcpc/default.script ] || exit 4
 ifconfig wlan0 >/dev/null 2>&1 || exit 4
+if ifconfig wlan0 | grep -Eq 'inet addr:([1-9][0-9]*\.|0\.[1-9])'; then
+    echo 'Existing IP address; refusing to alter active interface' >&2
+    exit 5
+fi
 # Do not compete with OEM networking or change a working connection.
 for proc in anyka_ipc wpa_supplicant udhcpc hostapd udhcpd; do
     if pidof "$proc" >/dev/null 2>&1; then
@@ -32,7 +36,7 @@ cleanup() {
     fi
     rmdir "$run" 2>/dev/null || :
 }
-trap cleanup EXIT
+trap cleanup 0
 trap 'exit 1' HUP INT TERM
 ifconfig wlan0 up
 wpa_supplicant -B -i wlan0 -D nl80211 -c "$cfg" -P "$run/wpa.pid" -C "$run"
@@ -47,5 +51,5 @@ done
 [ "$i" -lt 45 ] || { echo 'Association timed out' >&2; exit 6; }
 udhcpc -i wlan0 -s /usr/share/udhcpc/default.script -p "$run/dhcp.pid" -n -t 5 -T 3
 ifconfig wlan0 | grep -q 'inet addr:' || { echo 'DHCP address missing' >&2; exit 7; }
-trap - EXIT HUP INT TERM
+trap - 0 HUP INT TERM
 echo 'Local station initialized'
