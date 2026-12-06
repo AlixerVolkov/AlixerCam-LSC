@@ -501,6 +501,7 @@ jobs:
           }
           ''')
           PY
+          python3 "$GITHUB_WORKSPACE/experimental/ota10/integration.py" "$GITHUB_WORKSPACE/experimental/ota10"
           make -j2 CROSS_GCC="$CROSS_GCC" src/{audio_in,audio_out,auth,button,cap_pipeline,cfgfile,dns_spoof,http_srv,ir,led,main,onvif_auth,onvif_events,onvif,onvif_ptz,onvif_wsd,ptz_motor,rtsp_server,snapshot,stats,timesync,web_assets,wifi_cfg,wifi_ctrl}.o
           test "$(find src -maxdepth 1 -name '*.o' | wc -l)" -eq 24
           readelf -h src/main.o | grep ARM
@@ -555,7 +556,48 @@ jobs:
           timeout 20s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" -E LD_LIBRARY_PATH="$PWD/lsc-runtime/lib" -E LD_BIND_NOW=1 ipcd/src/ipcd/ipcd --help > link-report/qemu-help.txt 2>&1 || { cat link-report/qemu-help.txt; exit 1; }
           grep -q 'sensor-cfg' link-report/qemu-help.txt
           timeout 10s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" link-report/lsc-ptz --version
+          timeout 10s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" link-report/lsc-ptz --selftest
           sha256sum link-report/lsc-ptz >> link-report/SHA256SUMS
+      - name: Build and test separate hardware TLS services
+        run: |
+          set -e
+          curl -fsSL --retry 3 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2 -o mbedtls.tar.bz2
+          echo 'bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b  mbedtls.tar.bz2' | sha256sum -c
+          tar -xjf mbedtls.tar.bz2
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path("mbedtls-3.6.8/include/mbedtls/mbedtls_config.h").read_text()
+          names="""MBEDTLS_ECP_DP_SECP192R1_ENABLED MBEDTLS_ECP_DP_SECP224R1_ENABLED MBEDTLS_ECP_DP_SECP192K1_ENABLED MBEDTLS_ECP_DP_SECP224K1_ENABLED MBEDTLS_ECP_DP_SECP256K1_ENABLED MBEDTLS_ECP_DP_BP256R1_ENABLED MBEDTLS_ECP_DP_BP384R1_ENABLED MBEDTLS_ECP_DP_BP512R1_ENABLED MBEDTLS_ECP_DP_CURVE448_ENABLED MBEDTLS_KEY_EXCHANGE_PSK_ENABLED MBEDTLS_KEY_EXCHANGE_DHE_PSK_ENABLED MBEDTLS_KEY_EXCHANGE_ECDHE_PSK_ENABLED MBEDTLS_KEY_EXCHANGE_RSA_PSK_ENABLED MBEDTLS_KEY_EXCHANGE_RSA_ENABLED MBEDTLS_KEY_EXCHANGE_DHE_RSA_ENABLED MBEDTLS_KEY_EXCHANGE_ECDH_ECDSA_ENABLED MBEDTLS_KEY_EXCHANGE_ECDH_RSA_ENABLED MBEDTLS_SSL_DTLS_CONNECTION_ID MBEDTLS_SSL_DTLS_CONNECTION_ID_COMPAT MBEDTLS_SSL_CONTEXT_SERIALIZATION MBEDTLS_SSL_KEYING_MATERIAL_EXPORT MBEDTLS_SSL_RENEGOTIATION MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_PSK_ENABLED MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_PSK_EPHEMERAL_ENABLED MBEDTLS_SSL_PROTO_DTLS MBEDTLS_SSL_DTLS_ANTI_REPLAY MBEDTLS_SSL_DTLS_HELLO_VERIFY MBEDTLS_SSL_DTLS_CLIENT_PORT_REUSE MBEDTLS_CAMELLIA_C MBEDTLS_ARIA_C MBEDTLS_CCM_C MBEDTLS_DES_C MBEDTLS_DHM_C MBEDTLS_PKCS7_C MBEDTLS_PKCS12_C MBEDTLS_SSL_COOKIE_C MBEDTLS_X509_CSR_PARSE_C MBEDTLS_X509_CSR_WRITE_C""".split()
+          import re
+          for n in names:
+              s,count=re.subn(r"^#define "+n+r"(?=\s|$)","// #define "+n,s,flags=re.M)
+              assert count==1,n
+          Path("compact-config.h").write_text(s)
+          PY
+          ASSET="$GITHUB_WORKSPACE/experimental/ota10"
+          CFG="$PWD/compact-config.h"
+          cmake -S mbedtls-3.6.8 -B tls-host -DCMAKE_BUILD_TYPE=MinSizeRel -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF -DMBEDTLS_CONFIG_FILE="$CFG"
+          cmake --build tls-host -j2
+          inc=(-I "$PWD/mbedtls-3.6.8/include" "-DMBEDTLS_CONFIG_FILE=\"$CFG\"")
+          mkdir -p portal-fixture/state
+          fixture="$PWD/portal-fixture"
+          gcc -std=gnu99 -Os "${inc[@]}" -DLSC_TEST_BUILD -Dmain=mqtt_main -c "$ASSET/mqtt-session.c" -o mqtt-host.o
+          gcc -std=gnu99 -Os "${inc[@]}" "-DS=\"$fixture/state/\"" "-DPROFILE=\"$fixture/ipcd.conf\"" "-DDISPATCH=\"$fixture/dispatch.sh\"" -c "$ASSET/hardware-https.c" -o https-host.o
+          gcc -Os "$ASSET/hardware-main.c" mqtt-host.o https-host.o -L tls-host/library -lmbedtls -lmbedx509 -lmbedcrypto -o hardware-host
+          set -o pipefail
+          sudo python3 "$ASSET/test-integration.py" "$PWD/hardware-host" "$fixture" | tee link-report/hardware-host-tests.txt
+          cmake -S mbedtls-3.6.8 -B tls-arm -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm -DCMAKE_C_COMPILER="$CROSS_GCC" -DCMAKE_AR="${CROSS_GCC%gcc}gcc-ar" -DCMAKE_RANLIB="${CROSS_GCC%gcc}gcc-ranlib" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_C_FLAGS='-march=armv5te -mfloat-abi=soft -Os -flto -ffunction-sections -fdata-sections' -DENABLE_PROGRAMS=OFF -DENABLE_TESTING=OFF -DMBEDTLS_FATAL_WARNINGS=OFF -DMBEDTLS_CONFIG_FILE="$CFG"
+          cmake --build tls-arm -j2
+          flags=(-std=gnu99 -Os -march=armv5te -mfloat-abi=soft -flto -ffunction-sections -fdata-sections)
+          "$CROSS_GCC" "${flags[@]}" "${inc[@]}" -Dmain=mqtt_main -c "$ASSET/mqtt-session.c" -o mqtt-arm.o
+          "$CROSS_GCC" "${flags[@]}" "${inc[@]}" -c "$ASSET/hardware-https.c" -o https-arm.o
+          "$CROSS_GCC" "${flags[@]}" -Wl,--gc-sections -s "$ASSET/hardware-main.c" mqtt-arm.o https-arm.o -L tls-arm/library -lmbedtls -lmbedx509 -lmbedcrypto -o link-report/mqtt-hardware
+          readelf -h -A -l -d link-report/mqtt-hardware > link-report/hardware-elf.txt
+          timeout 15s qemu-arm -cpu arm926 -L "$PWD/lsc-runtime" -E LD_BIND_NOW=1 link-report/mqtt-hardware --hardware-https
+          cp "$ASSET/hardware-dispatch.sh" "$ASSET/hardware-portal.sh" "$ASSET/hardware.html" link-report/
+          sh -n link-report/hardware-dispatch.sh
+          sh -n link-report/hardware-portal.sh
+          (cd link-report && sha256sum ipcd-lab lsc-ptz mqtt-hardware hardware-dispatch.sh hardware-portal.sh hardware.html > OTA10-SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: ota10-arm-hardware-candidate
