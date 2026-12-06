@@ -18,18 +18,24 @@ for proc in anyka_ipc wpa_supplicant udhcpc hostapd udhcpd; do
         exit 5
     fi
 done
-mkdir -p "$run"
-ifconfig wlan0 up
-wpa_supplicant -B -i wlan0 -D nl80211 -c "$cfg" -P "$run/wpa.pid" -C "$run"
+mkdir "$run" || { echo "Existing laboratory run directory" >&2; exit 5; }
 cleanup() {
+    if [ -f "$run/dhcp.pid" ]; then
+        read -r pid < "$run/dhcp.pid"
+        case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || : ;; esac
+        rm -f "$run/dhcp.pid"
+    fi
     if [ -f "$run/wpa.pid" ]; then
         read -r pid < "$run/wpa.pid"
         case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || : ;; esac
         rm -f "$run/wpa.pid"
     fi
+    rmdir "$run" 2>/dev/null || :
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+ifconfig wlan0 up
+wpa_supplicant -B -i wlan0 -D nl80211 -c "$cfg" -P "$run/wpa.pid" -C "$run"
 i=0
 while [ "$i" -lt 45 ]; do
     if wpa_cli -p "$run" -i wlan0 status 2>/dev/null | grep -qx 'wpa_state=COMPLETED'; then
