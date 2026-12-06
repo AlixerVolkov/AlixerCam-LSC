@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/wait.h>
 #include "mbedtls/ssl.h"
 #include "mbedtls/platform_util.h"
 #include "mbedtls/net_sockets.h"
@@ -121,6 +122,41 @@ static int publish_memory(mbedtls_ssl_context *s,const char *topic) {
     snprintf(value,sizeof(value),"%lu",kb);
     return publish_text(s,topic,value,1);
 }
+/* Exact topics only, no shell interpolation, one bounded hardware worker. */
+static const char *control_names[]={"ptz","home","status_led","white_light","white_light/brightness"};
+#define CONTROL_COUNT 5
+static int control_value(unsigned index,const unsigned char *p,size_t n,char value[16]) {
+    size_t i; unsigned number=0;
+    if(!n || n>=16 || memchr(p,0,n))return 0;
+    memcpy(value,p,n);value[n]=0;
+    switch(index) {
+      case 0: return !strcmp(value,"left")||!strcmp(value,"right")||!strcmp(value,"up")||!strcmp(value,"down")||!strcmp(value,"stop");
+      case 1: return !strcmp(value,"1");
+      case 2: case 3: return !strcmp(value,"ON")||!strcmp(value,"OFF");
+      case 4:
+        if(n>3)return 0;
+        for(i=0;i<n;i++){if(p[i]<'0'||p[i]>'9')return 0;number=number*10+(unsigned)(p[i]-'0');}
+        return number<=100;
+    }
+    return 0;
+}
+static int start_control(pid_t *worker,unsigned index,const unsigned char *p,size_t n) {
+    char value[16]; pid_t pid;
+    if(*worker>0 || !control_value(index,p,n,value))return 0;
+    pid=fork();
+    if(pid<0)return -1;
+    if(pid==0){
+        const char *script="/usr/local/lsc/scripts/hardware-dispatch.sh";
+        /* Local fixture only, never populated from MQTT. */
+        const char *fixture=getenv("LSC_TEST_DISPATCH");
+        if(fixture&&*fixture)script=fixture;
+        /* Child must not hold the parent's TLS socket or keepalive timer. */
+        int fd; alarm(0); for(fd=3;fd<256;fd++)close(fd);
+        execl("/bin/sh","sh",script,control_names[index],value,(char *)0);
+        _exit(127);
+    }
+    *worker=pid;return 0;
+}
 int main(int argc, char **argv) {
     int r, rc = 1;
     unsigned char type, password[MAX_FIELD], body[MAX_PACKET], incoming[MAX_PACKET];
@@ -129,6 +165,9 @@ int main(int argc, char **argv) {
     long last_ping, last_telemetry=0;
     int check_only=argc==10 && !strcmp(argv[9],"--check");
     int diagnostic=argc==10 && !check_only;
+    int controls=!check_only && getenv("LSC_CONTROL_ENABLE") && !strcmp(getenv("LSC_CONTROL_ENABLE"),"1");
+    char control_topics[CONTROL_COUNT][MAX_FIELD+1];
+    pid_t worker=0;
     char telemetry[MAX_FIELD+1], discovery[160], config[2048];
     char memory[MAX_FIELD+1], memory_discovery[160], memory_config[2048];
     /* Clean session, retained QoS 0 will, username and password. */
@@ -146,6 +185,16 @@ int main(int argc, char **argv) {
         !ascii_field(argv[7],MAX_FIELD) || !ascii_field(argv[8],MAX_FIELD) ||
         strpbrk(argv[7],"#+") || strpbrk(argv[8],"#+") || !strcmp(argv[7],argv[8])) {
         fprintf(stderr,"Usage: %s HOST PORT CA CLIENT_ID USER PASSWORD_FILE STATUS_TOPIC COMMAND_TOPIC [DEVICE_ID|--check]\n",argv[0]); return 2;
+    }
+    if(controls) {
+        const char suffix[]="/cmd/ptz";
+        size_t len=strlen(argv[8]),tail=sizeof(suffix)-1;
+        unsigned i;
+        if(len<=tail || strcmp(argv[8]+len-tail,suffix))return 2;
+        for(i=0;i<CONTROL_COUNT;i++){
+            int k=snprintf(control_topics[i],sizeof(control_topics[i]),"%.*s/cmd/%s",(int)(len-tail),argv[8],control_names[i]);
+            if(k<0 || (size_t)k>=sizeof(control_topics[i]))return 2;
+        }
     }
     if(diagnostic) {
         const char suffix[]="/status/online";
@@ -219,9 +268,17 @@ int main(int argc, char **argv) {
         if(write_all(&ssl,disconnect,sizeof(disconnect))) { r=-11; goto fail; }
         puts("MQTT authentication verified"); rc=0; goto done;
     }
-    n=0; body[n++]=0; body[n++]=1; field(body,&n,argv[8],strlen(argv[8])); body[n++]=1;
-    if (packet(&ssl,0x82,body,n) || recv_packet(&ssl,&type,incoming,&received) ||
-        type!=0x90 || received!=3 || incoming[0]!=0 || incoming[1]!=1 || incoming[2]>1) { r=-3; goto fail; }
+    n=0; body[n++]=0; body[n++]=1;
+    {
+        unsigned i,count=controls?CONTROL_COUNT:1;
+        for(i=0;i<count;i++){
+            const char *topic=controls?control_topics[i]:argv[8];
+            field(body,&n,topic,strlen(topic));body[n++]=1;
+        }
+        if(packet(&ssl,0x82,body,n)||recv_packet(&ssl,&type,incoming,&received)||
+           type!=0x90 || received!=2+count || incoming[0]!=0 || incoming[1]!=1){r=-3;goto fail;}
+        for(i=0;i<count;i++)if(incoming[2+i]>1){r=-3;goto fail;}
+    }
     if (publish_status(&ssl,argv[7],"ON")) { r=-4; goto fail; }
     alarm(0);
     last_ping=monotonic_sec();
@@ -234,9 +291,10 @@ int main(int argc, char **argv) {
     }
     puts("MQTT session online"); fflush(stdout);
     while (!stopping) {
-        size_t topiclen, offset; unsigned qos; unsigned char ack[2];
+        size_t topiclen, offset; unsigned qos,command_index=0; unsigned char ack[2];
         /* Bound writes and partial packets; timeouts at packet boundaries trigger keepalive. */
         long now=monotonic_sec();
+        if(worker>0 && waitpid(worker,NULL,WNOHANG)==worker)worker=0;
         alarm(20);
         if(now<0 || (ping_pending && now-last_ping>=10)) { r=-5; goto fail; }
         if(!ping_pending && now-last_ping>=5) {
@@ -254,15 +312,23 @@ int main(int argc, char **argv) {
         if(type==0xd0 && received==0 && ping_pending) { ping_pending=0; continue; }
         if((type&0xf0)!=0x30 || received<2) { r=-6; goto fail; }
         qos=(type>>1)&3; topiclen=((size_t)incoming[0]<<8)|incoming[1]; offset=2+topiclen;
-        if(qos>1 || !topiclen || offset>received ||
-           topiclen!=strlen(argv[8]) || memcmp(incoming+2,argv[8],topiclen)) { r=-7; goto fail; }
+        if(qos>1 || !topiclen || offset>received) { r=-7; goto fail; }
+        {
+            unsigned count=controls?CONTROL_COUNT:1;
+            for(command_index=0;command_index<count;command_index++){
+                const char *topic=controls?control_topics[command_index]:argv[8];
+                if(topiclen==strlen(topic)&&!memcmp(incoming+2,topic,topiclen))break;
+            }
+            if(command_index==count){r=-7;goto fail;}
+        }
         if(qos==1) {
             if(received-offset<2 || !(incoming[offset]||incoming[offset+1])) { r=-8; goto fail; }
             ack[0]=incoming[offset++]; ack[1]=incoming[offset++];
         }
         if(received-offset>MAX_PAYLOAD) { r=-9; goto fail; }
-        /* Intentionally do not execute or log command content. Ignore retained commands. */
-        printf("Command received (%lu bytes, retained=%u); no actuator action\n",(unsigned long)(received-offset),type&1); fflush(stdout);
+        /* Drop retained and DUP deliveries; never execute arbitrary payloads. */
+        if(controls && !(type&9) && start_control(&worker,command_index,incoming+offset,received-offset)) { r=-14;goto fail; }
+        printf("Command received (%lu bytes, retained=%u); %s\n",(unsigned long)(received-offset),type&1,controls?"opt-in controls":"no actuator action"); fflush(stdout);
         if(qos==1 && packet(&ssl,0x40,ack,2)) { r=-10; goto fail; }
     }
     alarm(10);
@@ -271,6 +337,8 @@ int main(int argc, char **argv) {
 fail:
     fprintf(stderr,"TLS/MQTT probe failed: %d\n",r);
 done:
+    /* Let the bounded adapter finish; no overlapping workers. */
+    if(worker>0){alarm(20);(void)waitpid(worker,NULL,0);}
     if (rc==0) (void)mbedtls_ssl_close_notify(&ssl);
     mbedtls_net_free(&net); mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
     mbedtls_x509_crt_free(&ca); mbedtls_ctr_drbg_free(&rng); mbedtls_entropy_free(&entropy);
