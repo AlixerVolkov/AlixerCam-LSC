@@ -127,11 +127,12 @@ int main(int argc, char **argv) {
     size_t passlen=0, n=0, received=0;
     int ping_pending=0;
     long last_ping, last_telemetry=0;
-    int diagnostic=argc==10;
+    int check_only=argc==10 && !strcmp(argv[9],"--check");
+    int diagnostic=argc==10 && !check_only;
     char telemetry[MAX_FIELD+1], discovery[160], config[2048];
     char memory[MAX_FIELD+1], memory_discovery[160], memory_config[2048];
     /* Clean session, retained QoS 0 will, username and password. */
-    const unsigned char proto[]={0,4,'M','Q','T','T',4,0xe6,0,15};
+    unsigned char proto[]={0,4,'M','Q','T','T',4,0xe6,0,15};
     const unsigned char disconnect[] = {0xe0,0};
     const unsigned char ping[] = {0xc0,0};
     mbedtls_net_context net;
@@ -144,7 +145,7 @@ int main(int argc, char **argv) {
         !ascii_field(argv[4],23) || !ascii_field(argv[5],MAX_FIELD) ||
         !ascii_field(argv[7],MAX_FIELD) || !ascii_field(argv[8],MAX_FIELD) ||
         strpbrk(argv[7],"#+") || strpbrk(argv[8],"#+") || !strcmp(argv[7],argv[8])) {
-        fprintf(stderr,"Usage: %s HOST PORT CA CLIENT_ID USER PASSWORD_FILE STATUS_TOPIC COMMAND_TOPIC [DEVICE_ID]\n",argv[0]); return 2;
+        fprintf(stderr,"Usage: %s HOST PORT CA CLIENT_ID USER PASSWORD_FILE STATUS_TOPIC COMMAND_TOPIC [DEVICE_ID|--check]\n",argv[0]); return 2;
     }
     if(diagnostic) {
         const char suffix[]="/status/online";
@@ -208,11 +209,16 @@ int main(int argc, char **argv) {
     printf("TLS verified: %s\n",mbedtls_ssl_get_version(&ssl));
     memcpy(body,proto,sizeof(proto)); n=sizeof(proto);
     field(body,&n,argv[4],strlen(argv[4]));
-    field(body,&n,argv[7],strlen(argv[7])); field(body,&n,"OFF",3);
+    if(check_only) body[7]=0xc2;
+    else { field(body,&n,argv[7],strlen(argv[7])); field(body,&n,"OFF",3); }
     field(body,&n,argv[5],strlen(argv[5])); field(body,&n,password,passlen);
     if (packet(&ssl,0x10,body,n) || recv_packet(&ssl,&type,incoming,&received) ||
         type!=0x20 || received!=2 || incoming[0]!=0 || incoming[1]!=0) { r=-2; goto fail; }
     mbedtls_platform_zeroize(password,sizeof(password)); mbedtls_platform_zeroize(body,sizeof(body));
+    if(check_only) {
+        if(write_all(&ssl,disconnect,sizeof(disconnect))) { r=-11; goto fail; }
+        puts("MQTT authentication verified"); rc=0; goto done;
+    }
     n=0; body[n++]=0; body[n++]=1; field(body,&n,argv[8],strlen(argv[8])); body[n++]=1;
     if (packet(&ssl,0x82,body,n) || recv_packet(&ssl,&type,incoming,&received) ||
         type!=0x90 || received!=3 || incoming[0]!=0 || incoming[1]!=1 || incoming[2]>1) { r=-3; goto fail; }
