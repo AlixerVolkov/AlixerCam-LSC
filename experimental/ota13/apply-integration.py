@@ -22,18 +22,18 @@ static int read_preference(const char *path,char *b,size_t cap){
     if(n!=s.st_size||b[n-1]!='\n'||memchr(b,0,n))return -1;
     b[n-1]=0;return 1;
 }
-static void orientation_load(void){
+static void orientation_load(struct capture_cfg *cfg){
     char b[16];int rc=read_preference("/etc/config/alixer-orientation",b,sizeof(b));
-    g_capture_cfg.flip_en=0;g_capture_cfg.mirror_en=0;
+    cfg->flip_en=0;cfg->mirror_en=0;
     if(rc>0){
-        if(!strcmp(b,"rotate180"))g_capture_cfg.flip_en=g_capture_cfg.mirror_en=1;
-        else if(!strcmp(b,"flip"))g_capture_cfg.flip_en=1;
-        else if(!strcmp(b,"mirror"))g_capture_cfg.mirror_en=1;
+        if(!strcmp(b,"rotate180"))cfg->flip_en=cfg->mirror_en=1;
+        else if(!strcmp(b,"flip"))cfg->flip_en=1;
+        else if(!strcmp(b,"mirror"))cfg->mirror_en=1;
         else if(strcmp(b,"normal"))rc=-1;
     }
     hw_state("/tmp/lsc/state/orientation",rc<0?"invalid\n":rc==0?"normal\n":
-       g_capture_cfg.flip_en&&g_capture_cfg.mirror_en?"rotate180\n":
-       g_capture_cfg.flip_en?"flip\n":g_capture_cfg.mirror_en?"mirror\n":"normal\n");
+       cfg->flip_en&&cfg->mirror_en?"rotate180\n":
+       cfg->flip_en?"flip\n":cfg->mirror_en?"mirror\n":"normal\n");
 }
 static void vision_start(void){
     char b[16];int rc=read_preference("/etc/config/alixer-vision",b,sizeof(b));
@@ -50,7 +50,7 @@ static void vision_start(void){
 }
 static void hw_poll(void)
 {''')
-rep(main,"    g_capture_cfg.flip_en = 0;\n    g_capture_cfg.mirror_en = 0;","    orientation_load();")
+rep(main,"    g_capture_cfg.flip_en = 0;\n    g_capture_cfg.mirror_en = 0;","    orientation_load(&g_capture_cfg);")
 rep(main,'    hw_status("manual\\n");\n    hw_state("/tmp/lsc/state/microphone-state",','    vision_start();\n    hw_state("/tmp/lsc/state/microphone-state",')
 # Choose a reasonable startup mode even when the light is in the hysteresis band.
 rep(main,"if(v>=900 && hw_active!=0) wanted=0;\n    else if(v<=400 && hw_active!=1) wanted=1;","if(v>=900 && hw_active!=0) wanted=0;\n    else if(v<=400 && hw_active!=1) wanted=1;\n    else if(hw_active<0) wanted=v<650?1:0;")
@@ -80,7 +80,6 @@ rep(d,'        queue night-mode.request "$val";;',r'''        [ ! -e /tmp/alixer
         persist /etc/config/alixer-orientation "$val";;''')
 # Separate logical home from mechanical reference. Persist coordinates only on explicit save.
 p=Path("lsc-ptz.c")
-rep(p,'STATE "ptz-preset-%d",slot','"/etc/config/alixer-ptz-preset-%d",slot') if False else None
 s=p.read_text()
 assert s.count('STATE "ptz-preset-%d"')==4
 s=s.replace('STATE "ptz-preset-%d"','"/etc/config/alixer-ptz-preset-%d"')
