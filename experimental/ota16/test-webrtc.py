@@ -197,9 +197,9 @@ with tempfile.TemporaryDirectory(prefix="lsc-protocol-") as tmp:
                 print("PASS repeated capability probes after talkback",flush=True)
                 # Stop the synthetic RTSP talk source before testing the browser-equivalent
                 # path. Its silence is never sent to real hardware; fixture uses RAM only.
-                try:request({"dst":"fixture","src":""},"POST")
-                except Exception:pass
+                request({"dst":"fixture","src":""},"POST")
                 time.sleep(2)
+                quiet=lib.fixture_returned();time.sleep(.4);assert lib.fixture_returned()==quiet,"previous talk source still active"
                 from aiortc import RTCPeerConnection, RTCConfiguration, RTCSessionDescription, RTCRtpSender, AudioStreamTrack
                 from av import AudioFrame
                 from fractions import Fraction
