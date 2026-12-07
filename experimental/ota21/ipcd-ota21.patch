@@ -1,0 +1,2611 @@
+--- a/src/ipcd/Makefile
++++ b/src/ipcd/Makefile
+@@ -81,7 +81,7 @@
+                -lplat_ai -lmpi_aenc \
+                -lakaudiocodec \
+             -Wl,--end-group \
+-            -lpthread -ldl -lm -lrt \
++            -lpthread -ldl -lm \
+             -Wl,--gc-sections \
+             -Wl,-rpath,/usr/lib \
+             -Wl,-rpath-link,$(LIB_DIR)
+--- a/src/ipcd/include/ipcd.h
++++ b/src/ipcd/include/ipcd.h
+@@ -27,7 +27,7 @@
+ /* Version, exposed across modules. Overridable from the Makefile
+  * for git-based version stamping. */
+ #ifndef IPCD_VERSION
+-#define IPCD_VERSION "0.3.0"
++#define IPCD_VERSION "0.3.0-lsc-ota20-audio"
+ #endif
+ 
+ /* ---------------------------------------------------------------- */
+@@ -56,7 +56,7 @@
+ #define BUTTON_HOLD_MS_RESET   5000
+ 
+ /* Listening ports */
+-#define HTTP_PORT            80
++#define HTTP_PORT            8080
+ #define RTSP_PORT_DEFAULT  8554
+ 
+ /* Where loose web assets live at runtime if IPCD_WEB_RUNTIME=1.
+@@ -450,7 +450,8 @@
+  * On not-initialized: returns -2.
+  *
+  * Typical frame size is 160 bytes (20 ms @ 8 kHz). */
+-int  audio_in_get_frame(uint8_t *out, size_t *len);
++int audio_in_get_frame(uint8_t *out,size_t *len);
++int audio_in_read_frame(uint8_t *out,size_t *len,uint64_t *cursor);
+ 
+ /* ---------------------------------------------------------------- */
+ /* ONVIF (onvif*.c) — SOAP services for Profile S + events         */
+@@ -508,6 +509,8 @@
+                            const char *host, int port,
+                            char *out, size_t cap, size_t *out_len);
+   /* PTZ (onvif_ptz.c) */
++int lsc_ptz_enabled(void);
++const char *lsc_ptz_profile_xml(void);
+ size_t onvif_ptz_dispatch(const char *op, const char *body,
+                           char *out, size_t cap);
+ 
+--- a/src/ipcd/src/audio_in.c
++++ b/src/ipcd/src/audio_in.c
+@@ -285,26 +285,37 @@
+ /* Master enable. Set to 0 via /api/config to disable mic entirely
+  * (audio is then absent from the RTSP SDP — clients see video
+  * only). Also useful for privacy. Default 1. */
+-static int g_audio_in_enable = 1;
++static int g_audio_in_enable = 0;
++static pthread_mutex_t enable_lock=PTHREAD_MUTEX_INITIALIZER;
++static pthread_t pump_tid;
++static int pump_running;
++static void *audio_pump(void *unused);
++#define FAN_SLOTS 32
++#define FAN_BYTES 2048
++static pthread_mutex_t fan_lock=PTHREAD_MUTEX_INITIALIZER;
++static uint64_t fan_seq,fan_epoch;
++static struct {size_t n;uint8_t b[FAN_BYTES];} fan[FAN_SLOTS];
+ 
+ void audio_in_set_enable(int enable)
+ {
+-    int prev = g_audio_in_enable;
+-    g_audio_in_enable = enable ? 1 : 0;
+-    fprintf(stderr, "[audio_in] master enable: %d -> %d\n", prev, g_audio_in_enable);
++    pthread_mutex_lock(&enable_lock);
++    int prev=g_audio_in_enable;g_audio_in_enable=enable?1:0;
++    pthread_mutex_unlock(&enable_lock);
++    fprintf(stderr, "[audio_in] master enable: %d -> %d\n",prev,!!enable);
+ 
+     /* If we just got disabled while a chain is running, tear it
+      * down. The next acquire will re-fail. */
+-    if (prev && !g_audio_in_enable && g_ai.streaming) {
++    if (prev && !enable && g_ai.initialized) {
+         pthread_mutex_lock(&g_ai.mtx);
+         chain_stop_locked();
+         pthread_mutex_unlock(&g_ai.mtx);
++        pthread_mutex_lock(&fan_lock); memset(fan,0,sizeof(fan));fan_seq+=FAN_SLOTS;fan_epoch++;pthread_mutex_unlock(&fan_lock);
+     }
+ }
+ 
+ int audio_in_get_enable(void)
+ {
+-    return g_audio_in_enable;
++    pthread_mutex_lock(&enable_lock);int en=g_audio_in_enable;pthread_mutex_unlock(&enable_lock);return en;
+ }
+ 
+ static long mono_ms(void)
+@@ -472,9 +483,10 @@
+ int audio_in_acquire(void)
+ {
+     if (!g_ai.initialized) return -1;
+-    if (!g_audio_in_enable) return -1;
++    if (!audio_in_get_enable()) return -1;
+     pthread_mutex_lock(&g_ai.mtx);
+-    if (g_ai.refcount == 0) {
++    if(!audio_in_get_enable()){pthread_mutex_unlock(&g_ai.mtx);return -1;}
++    if (!g_ai.streaming) {
+         if (chain_start_locked() != 0) {
+             pthread_mutex_unlock(&g_ai.mtx);
+             return -1;
+@@ -517,6 +529,8 @@
+      * audio — important on this single-core SoC where the AEC
+      * convolution + VENC video can starve each other. */
+     g_ai.initialized = 1;
++    pump_running=1;
++    if(pthread_create(&pump_tid,NULL,audio_pump,NULL)){pump_running=0;g_ai.initialized=0;pthread_mutex_destroy(&g_ai.mtx);return -1;}
+     fprintf(stderr, "[audio_in] init OK (lazy: chain opens on first use)\n");
+     return 0;
+ }
+@@ -524,6 +538,7 @@
+ void audio_in_shutdown(void)
+ {
+     if (!g_ai.initialized) return;
++    pthread_mutex_lock(&fan_lock);pump_running=0;pthread_mutex_unlock(&fan_lock);pthread_join(pump_tid,NULL);
+     pthread_mutex_lock(&g_ai.mtx);
+     chain_stop_locked();
+     g_ai.refcount = 0;
+@@ -544,7 +559,7 @@
+      *
+      * The actual SDK chain may not be open yet; acquire() opens
+      * it on demand if available returns true. */
+-    return g_ai.initialized && g_audio_in_enable;
++    return g_ai.initialized && audio_in_get_enable();
+ }
+ 
+ /* ============================================================ */
+@@ -662,3 +677,32 @@
+     pthread_mutex_unlock(&g_ai.mtx);
+     return 0;
+ }
++
++/* One SDK reader, independent cursors for all clients; no frame stealing. */
++static void *audio_pump(void *unused){
++    (void)unused;
++    for(;;){
++        pthread_mutex_lock(&fan_lock);int running=pump_running;uint64_t epoch=fan_epoch;pthread_mutex_unlock(&fan_lock);
++        if(!running)break;
++        uint8_t b[FAN_BYTES];size_t n=sizeof(b);
++        if(!audio_in_get_enable()){usleep(100000);continue;}
++        pthread_mutex_lock(&g_ai.mtx);int ready=g_ai.streaming;pthread_mutex_unlock(&g_ai.mtx);
++        if(!ready){usleep(50000);continue;}
++        if(audio_in_get_frame(b,&n)||!n){usleep(10000);continue;}
++        pthread_mutex_lock(&fan_lock);
++        if(epoch==fan_epoch&&audio_in_get_enable()){size_t i=(size_t)(fan_seq%FAN_SLOTS);memcpy(fan[i].b,b,n);fan[i].n=n;fan_seq++;}
++        pthread_mutex_unlock(&fan_lock);
++    }
++    return NULL;
++}
++int audio_in_read_frame(uint8_t *out,size_t *len,uint64_t *cursor){
++    if(!out||!len||!cursor)return -1;
++    pthread_mutex_lock(&fan_lock);
++    if(!audio_in_get_enable()){pthread_mutex_unlock(&fan_lock);*len=0;return -1;}
++    if(*cursor==UINT64_MAX||*cursor>fan_seq||fan_seq-*cursor>FAN_SLOTS)*cursor=fan_seq;
++    if(*cursor==fan_seq){pthread_mutex_unlock(&fan_lock);*len=0;return -1;}
++    size_t i=(size_t)((*cursor)++%FAN_SLOTS),n=fan[i].n;
++    if(n>*len)n=*len;
++    if(n)memcpy(out,fan[i].b,n);
++    pthread_mutex_unlock(&fan_lock);*len=n;return n?0:-1;
++}
+--- a/src/ipcd/src/audio_out.c
++++ b/src/ipcd/src/audio_out.c
+@@ -78,7 +78,7 @@
+  * the amp enable. We expose the number as a build-time configurable
+  * since other camera variants may differ. */
+ #ifndef AUDIO_AMP_GPIO
+-#define AUDIO_AMP_GPIO     1
++#define AUDIO_AMP_GPIO     82
+ #endif
+ 
+ /* Default speaker volume in dB. The SDK's ak_ao_set_volume accepts
+@@ -422,15 +422,10 @@
+      * doesn't toggle the GPIO for us. */
+     rc = ak_ao_set_speaker(0, 1);
+     if (rc != 0) {
+-        fprintf(stderr, "[audio_out] set_speaker rc=0x%x — "
+-                        "trying sysfs GPIO%d fallback\n",
+-                rc, AUDIO_AMP_GPIO);
+-        if (gpio_set(AUDIO_AMP_GPIO, 1) != 0) {
+-            fprintf(stderr, "[audio_out] amp enable failed both ways — "
+-                            "speaker may be silent\n");
+-            /* Not fatal: the AO channel is still open and writes
+-             * succeed; only the audible result is missing. */
+-        }
++        fprintf(stderr, "[audio_out] SDK speaker enable failed; no foreign GPIO fallback\n");
++        ak_ao_close(g_ao_handle);
++        g_ao_open=0;
++        return -1;
+     }
+     return 0;
+ }
+@@ -478,6 +473,8 @@
+ /* ============================================================ */
+ static pthread_t g_spk_tid;
+ static int       g_spk_run;
++/* Speaker-thread counters; read only after pthread_join. */
++static unsigned long g_sdk_ok_frames,g_sdk_error_frames;
+ 
+ static void *speaker_thread(void *arg)
+ {
+@@ -497,7 +494,8 @@
+         ring_pop_locked(frame, AO_FRAME_BYTES);
+         pthread_mutex_unlock(&g_ring_mtx);
+ 
+-        sdk_speaker_send(frame, AO_FRAME_BYTES);
++        if(sdk_speaker_send(frame, AO_FRAME_BYTES))g_sdk_error_frames++;
++        else g_sdk_ok_frames++;
+ 
+         pthread_mutex_lock(&g_ring_mtx);
+     }
+@@ -552,6 +550,7 @@
+     }
+     fprintf(stderr, "[audio_out] init: ak_ao_open succeeded\n");
+ 
++    g_sdk_ok_frames=g_sdk_error_frames=0;
+     g_spk_run = 1;
+     if (pthread_create(&g_spk_tid, NULL, speaker_thread, NULL) != 0) {
+         fprintf(stderr, "[audio_out] init: pthread_create failed\n");
+@@ -573,6 +572,7 @@
+     pthread_cond_broadcast(&g_ring_cv);
+     pthread_mutex_unlock(&g_ring_mtx);
+     pthread_join(g_spk_tid, NULL);
++    fprintf(stderr,"[audio_out] SDK frames ok=%lu errors=%lu\n",g_sdk_ok_frames,g_sdk_error_frames);
+ 
+     /* sdk_speaker_close handles wait_play_finish, set_speaker(0)
+      * and ak_ao_close in the right order. */
+@@ -733,7 +733,7 @@
+             pcm16k[i * 2 + 1] = cur;
+             prev = cur;
+         }
+-        audio_out_push_pcm(pcm16k, n_in * 2);
++        if(audio_out_push_pcm(pcm16k, n_in * 2))return -1;
+         off += n_in;
+     }
+     return 0;
+--- a/src/ipcd/src/auth.c
++++ b/src/ipcd/src/auth.c
+@@ -579,7 +579,7 @@
+      * older signature in case future code wants to do its own
+      * URL/scope check at a higher level.
+      */
+-    (void)uri;
++    if (!uri || strcmp(authz_uri, uri) != 0) return AUTH_FAIL;
+ 
+     if (!authz_uri[0]) return AUTH_NEEDED;
+ 
+@@ -712,6 +712,6 @@
+     if (strncasecmp(authz_value, "Digest", 6) == 0)
+         return verify_digest(authz_value, method, uri);
+     if (strncasecmp(authz_value, "Basic", 5) == 0)
+-        return verify_basic(authz_value);
++        return AUTH_FAIL;
+     return AUTH_NEEDED;
+ }
+--- a/src/ipcd/src/cap_pipeline.c
++++ b/src/ipcd/src/cap_pipeline.c
+@@ -488,10 +488,22 @@
+ /* (dev_id, info) — verified by disassembly of libplat_vpss.so */
+ extern int   isp_set_flip_mirror(int dev_id, struct isp_flip_mirror_info *info);
+ extern int   isp_get_flip_mirror(int dev_id, struct isp_flip_mirror_info *info);
++int lsc_orientation_apply(int flip,int mirror){
++    if(flip<0||flip>1||mirror<0||mirror>1)return -1;
++    /* OEM effect 8: mirror=bit 0 -> first word; flip=bit 1 -> second. */
++    struct isp_flip_mirror_info want={mirror,flip},got={-1,-1};
++    int rc=isp_set_flip_mirror(0,&want);
++    int rd=isp_get_flip_mirror(0,&got);
++    fprintf(stderr,"[lsc-orientation] set=%d read=%d flip=%d mirror=%d requested=%d/%d\n",
++            rc,rd,got.mirror_en,got.flip_en,flip,mirror);
++    return rc||rd||got.mirror_en!=flip||got.flip_en!=mirror?-1:0;
++}
+ extern int   ak_vpss_get_sensor_fps(int dev_id, int *fps);
+ 
+ /* libmpi_venc.so */
+ extern int   ak_venc_open(const struct encode_param *param, int *out_handle_id);
++extern int ak_venc_close(int handle_id);
++extern int ak_venc_release_stream(int handle_id, struct video_stream *vs);
+ extern int   ak_venc_get_attr(int handle_id, struct encode_param *param);
+ extern int   ak_venc_set_attr(int handle_id, const struct encode_param *param);
+ 
+@@ -510,7 +522,7 @@
+ /* Configuration                                                          */
+ /* ====================================================================== */
+ 
+-#define DEFAULT_SENSOR_CONFIG  "/etc/config/isp_f37p_mipi_1lane_h3b.conf"
++#define DEFAULT_SENSOR_CONFIG  "/etc/config/isp_sc2336_mipi_2lane_h3b.conf"
+ #define DEFAULT_FPS              15
+ /* GOP length in seconds. We use 1 second (= one IDR every ~8 frames at
+  * effective framerate) instead of the original 2 seconds, because VLC
+@@ -1051,6 +1063,10 @@
+     unsigned int i, pick = n - 1;              /* smallest if unknown */
+     for (i = 0; i < n; i++)
+         if (res && sizes[i].venc + sizes[i].vi <= res) { pick = i; break; }
++    if (!res || sizes[pick].venc + sizes[pick].vi > res) {
++        fprintf(stderr, "[mem] Unverified DMA reservation; refusing capture\n");
++        return -1;
++    }
+     fprintf(stderr, "[mem] DT dma_reserved = %#x -> %s\n", res, sizes[pick].what);
+ 
+     fprintf(stderr, "[mem] ak_mem_init(0)\n");
+@@ -1401,20 +1417,6 @@
+      *    device_enabled flag, then calls "viN=enabled" through a
+      *    callback (presumably to notify other modules like VENC). */
+     fprintf(stderr, "[vi] ak_vi_enable_dev(0)\n");
+-    /* flip/mirror must be set before capture starts */
+-    if (G_cfg.flip_en || G_cfg.mirror_en)
+-    {
+-        struct isp_flip_mirror_info fm;
+-        /* Only call the ISP when asked. On the GNCC GK2 (JX-F37) a
+-         * successful flip=0 mirror=0 shifts the Bayer phase and washes
+-         * the colour out; leaving the ISP untouched keeps the tuning
+-         * that load_sensor_cfg applied. */
+-        fm.flip_en   = G_cfg.flip_en;
+-        fm.mirror_en = G_cfg.mirror_en;
+-        fprintf(stderr, "[isp] isp_set_flip_mirror flip=%d mirror=%d\n", fm.flip_en, fm.mirror_en);
+-        { int _fr = isp_set_flip_mirror(0, &fm);
+-          fprintf(stderr, "[isp] isp_set_flip_mirror rc=%d\n", _fr); }
+-    }
+     rc = ak_vi_enable_dev(0);
+     if (rc != 0) {
+         fprintf(stderr, "[vi] ak_vi_enable_dev(0) failed: 0x%x\n", rc);
+@@ -1422,7 +1424,7 @@
+     }
+     g_vi_dev_enabled = 1;
+     fprintf(stderr, "[vi] dev enabled\n");
+-    if (G_cfg.flip_en || G_cfg.mirror_en) {
++    if (0) {
+         int v = soi_sensor_flip_mirror(G_cfg.flip_en, G_cfg.mirror_en);
+         fprintf(stderr, "[sensor] reg 0x12 <- 0x%02x (%s)\n",
+                 v < 0 ? 0 : v, v < 0 ? "i2c write failed" : "ok");
+--- a/src/ipcd/src/cfgfile.c
++++ b/src/ipcd/src/cfgfile.c
+@@ -34,6 +34,7 @@
+ #include <sys/stat.h>
+ 
+ #include "ipcd.h"
++#include "lsc_credentials.h"
+ 
+ /* ---------------------------------------------------------------- */
+ /* Helpers                                                          */
+@@ -97,6 +98,7 @@
+ 
+ int cfgfile_set_creds(const char *user, const char *pass)
+ {
++    if((user && *user && !lsc_user_valid(user)) || (pass && *pass && !lsc_pass_valid(pass)) || (!!(user&&*user)!=!!(pass&&*pass))) return -1;
+     snprintf(g_http_user, sizeof(g_http_user), "%s", user ? user : "");
+     snprintf(g_http_pass, sizeof(g_http_pass), "%s", pass ? pass : "");
+     /* Persist by re-saving the whole config. We need a current
+@@ -113,6 +115,7 @@
+ {
+     if (!cfg) return -1;
+ 
++    if(lsc_credentials_read(IPCD_CONF_PATH,g_http_user,g_http_pass)<0) return -1;
+     FILE *f = fopen(IPCD_CONF_PATH, "r");
+     if (!f) return -1;
+ 
+@@ -120,7 +123,8 @@
+     int  applied = 0;
+ 
+     while (fgets(line, sizeof(line), f)) {
+-        /* Strip comments */
++        if(lsc_credential_key(line,NULL)) continue;
++        /* Strip comments (non-credential settings only) */
+         char *hash = strchr(line, '#');
+         if (hash) *hash = 0;
+ 
+@@ -278,7 +282,7 @@
+         fprintf(f, "http_user     = %s\n", g_http_user);
+     }
+     if (g_http_pass[0]) {
+-        fprintf(f, "http_pass     = %s\n", g_http_pass);
++        fprintf(f, "http_pass=%s\n", g_http_pass);
+     }
+ 
+     /* fsync + close so the bytes are on disk before rename. */
+--- a/src/ipcd/src/http_srv.c
++++ b/src/ipcd/src/http_srv.c
+@@ -430,7 +430,16 @@
+     /* Extract method + path before we decide whether to keep
+      * accumulating the body or hand off to a streaming handler. */
+     char method[8] = {0}, path[256] = {0};
+-    sscanf(buf, "%7s %255s", method, path);
++    if (sscanf(buf, "%7s %255s", method, path) != 2) goto done;
++    /* OTA8 never exposes the upstream web/Wi-Fi/config/talkback APIs. */
++    if (!((!strcmp(method,"GET") && !strcmp(path,"/snapshot.jpg")) ||
++          (!strcmp(method,"POST") && (!strcmp(path,"/onvif/device_service") ||
++                                       (!strcmp(path,"/onvif/media_service") || !strcmp(path,"/onvif/ptz_service")))))) {
++        send_text(fd,404,"Not Found","not supported\n");
++        goto done;
++    }
++    if (content_len < 0 || (size_t)content_len >= sizeof(buf)-header_len) goto done;
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+ 
+     /* /talkback is special: body can be megabytes. We hand off to
+      * a streaming handler that reads from the socket directly,
+@@ -500,9 +509,14 @@
+     else if (is_post && !strncmp(path, "/onvif/", 7)) {
+         const char *body = buf + header_len;
+         char host_hdr[80];
+-        if (get_header(buf, "Host", host_hdr, sizeof(host_hdr)) != 0) {
+-            host_hdr[0] = 0;
+-        }
++    struct sockaddr_in local = {0};
++    socklen_t local_len = sizeof(local);
++    char local_ip[INET_ADDRSTRLEN];
++    if (getsockname(fd,(struct sockaddr *)&local,&local_len)!=0 ||
++        !inet_ntop(AF_INET,&local.sin_addr,local_ip,sizeof(local_ip))) {
++        send_text(fd,500,"ERR","local address unavailable\n"); goto done;
++    }
++    snprintf(host_hdr,sizeof(host_hdr),"%s:8080",local_ip);
+ 
+         /* Use a heap buffer for the response — some ONVIF responses
+          * (GetCapabilities, GetProfiles with both streams) are 4-6 KB.
+@@ -910,37 +924,7 @@
+         struct linger cl = { .l_onoff = 0, .l_linger = 0 };
+         setsockopt(cfd, SOL_SOCKET, SO_LINGER, &cl, sizeof(cl));
+ 
+-        pthread_t tid;
+-        pthread_attr_t attr;
+-        pthread_attr_init(&attr);
+-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+-        /* Smaller stack: each thread does a single short request,
+-         * 64 KiB is plenty. uClibc default is often 2 MiB which
+-         * makes us run out of address space when the user spam-
+-         * clicks the nav and 20+ threads are in flight. */
+-        pthread_attr_setstacksize(&attr, 64 * 1024);
+-        int rc = pthread_create(&tid, &attr, conn_thread,
+-                                (void *)(intptr_t)cfd);
+-        pthread_attr_destroy(&attr);
+-        if (rc != 0) {
+-            /* Thread creation failed (typically EAGAIN under load).
+-             * Send a 503 so the browser shows an error instead of
+-             * a blank page from "connection closed mid-handshake".
+-             * Then close and move on; the next request will likely
+-             * succeed once previous threads have drained. */
+-            const char resp[] =
+-                "HTTP/1.1 503 Service Unavailable\r\n"
+-                "Content-Length: 21\r\n"
+-                "Content-Type: text/plain\r\n"
+-                "Connection: close\r\n"
+-                "\r\n"
+-                "Server busy, retry.\n";
+-            (void)send(cfd, resp, sizeof(resp) - 1, MSG_NOSIGNAL);
+-            shutdown(cfd, SHUT_RDWR);
+-            close(cfd);
+-            fprintf(stderr, "[http] thread spawn failed (%s), 503\n",
+-                    strerror(rc));
+-        }
++        handle_conn(cfd);
+     }
+     return NULL;
+ }
+--- a/src/ipcd/src/main.c
++++ b/src/ipcd/src/main.c
+@@ -32,8 +32,364 @@
+ #include <pthread.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
++#include <sys/stat.h>
++#include <fcntl.h>
++#include <stdint.h>
+ 
+ #include "ipcd.h"
++#include "lsc-speaker-volume.h"
++
++
++/* OEM ak_vi_switch_mode(dev, mode), ABI checked against LSC SDK.
++ * Local root-only, one-shot requests; no network endpoint and no boot switch. */
++extern int ak_vi_switch_mode(unsigned int dev_id, int mode);
++#define LSC_ISP_REQUEST "/tmp/lsc/state/isp-mode.request"
++static void lsc_isp_poll(void)
++{
++    char b[4];
++    struct stat st;
++    int fd=open(LSC_ISP_REQUEST,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++    if(fd<0) return;
++    if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_uid!=0 ||
++       (st.st_mode&077)!=0 || st.st_nlink!=1 || st.st_size!=2) {
++        close(fd);
++        unlink(LSC_ISP_REQUEST);
++        fprintf(stderr,"[lsc-isp] invalid request metadata\n");
++        return;
++    }
++    ssize_t n=read(fd,b,sizeof(b));
++    close(fd);
++    if(unlink(LSC_ISP_REQUEST)!=0) return;
++    if(n!=2 || b[1]!='\n' || b[0]<'0' || b[0]>'2') {
++        fprintf(stderr,"[lsc-isp] invalid mode\n");
++        return;
++    }
++    int mode=b[0]-'0';
++    fprintf(stderr,"[lsc-isp] switching mode=%d\n",mode);
++    int rc=ak_vi_switch_mode(0,mode);
++    fprintf(stderr,"[lsc-isp] mode=%d sdk_rc=%d\n",mode,rc);
++}
++
++
++/* Only local root can submit one-shot requests; no shell interpolation. */
++static int hw_read_request(const char *path, char *out, size_t cap)
++{
++    struct stat st; int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++    if(fd<0) return 0;
++    if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode) || st.st_uid!=0 ||
++       (st.st_mode&077)!=0 || st.st_nlink!=1 || st.st_size<2 ||
++       st.st_size>=(off_t)cap) { close(fd); unlink(path); return -1; }
++    ssize_t n=read(fd,out,cap-1); close(fd);
++    if(unlink(path)!=0 || n<2 || out[n-1]!='\n' || memchr(out,0,n)) return -1;
++    out[n-1]=0; return 1;
++}
++static int hw_write(const char *path,const char *s)
++{
++    int fd=open(path,O_WRONLY|O_NOFOLLOW);
++    if(fd<0) return -1;
++    size_t n=strlen(s); ssize_t w=write(fd,s,n); int rc=close(fd);
++    return w==(ssize_t)n && rc==0 ? 0 : -1;
++}
++static int hw_number(const char *path,int *v)
++{
++    FILE *f=fopen(path,"r"); char b[48],*end; long x;
++    if(!f) return -1;
++    int ok=fgets(b,sizeof(b),f)!=NULL; fclose(f);
++    if(!ok) return -1;
++    errno=0; x=strtol(b,&end,10);
++    if(errno||end==b||(*end!='\n'&&*end!=0)||x<0||x>1000000) return -1;
++    *v=(int)x; return 0;
++}
++#define HW_IR "/sys/class/leds/ir_led/brightness"
++#define HW_PWM "/sys/class/pwm/pwmchip0/pwm0/"
++#define HW_ADC "/sys/bus/iio/devices/iio:device0/in_voltage0_raw"
++#define HW_REQ "/tmp/lsc/state/night-mode.request"
++static int hw_auto=0, hw_active=-1, hw_hits=0, hw_white_owned=0, hw_ir_owned=0;
++static time_t hw_transition=0;
++static int hw_white_manual=0;
++static time_t hw_white_off_since=0;
++static void hw_state(const char *path,const char *s)
++{
++    char tmp[]="/tmp/lsc/state/.status.XXXXXX";
++    int fd=mkstemp(tmp);
++    if(fd<0) return;
++    int ok=write(fd,s,strlen(s))==(ssize_t)strlen(s);
++    if(close(fd)!=0) ok=0;
++    if(ok) { if(rename(tmp,path))unlink(tmp); }
++    else unlink(tmp);
++}
++
++static void hw_status(const char *s) {
++    hw_state("/tmp/lsc/state/night-mode",s);
++    hw_state("/tmp/lsc/state/night-mode-policy",hw_auto?"auto\n":"manual\n");
++}
++static int hw_white(int enable)
++{
++    if(!enable) return hw_write(HW_PWM "enable","0\n");
++    int p;
++    if(hw_number(HW_PWM "period",&p)||p!=1000000) return -1;
++    if(hw_write(HW_PWM "duty_cycle","500000\n")) return -1;
++    return hw_write(HW_PWM "enable","1\n");
++}
++static int orientation_flip,orientation_mirror,orientation_valid=1;
++static int orientation_explicit;
++extern int lsc_orientation_apply(int,int);
++static int orientation_set(int flip,int mirror){
++    if(lsc_orientation_apply(flip,mirror)){
++        hw_state("/tmp/lsc/state/orientation-result","sdk-error\n");
++        return -1;
++    }
++    orientation_flip=flip;orientation_mirror=mirror;
++    hw_state("/tmp/lsc/state/orientation",flip&&mirror?"rotate180\n":flip?"flip\n":mirror?"mirror\n":"normal\n");
++    hw_state("/tmp/lsc/state/orientation-result","sdk-readback-ok\n");
++    return 0;
++}
++static int hw_apply(int mode)
++{
++    /* day, IR night, color with white light. Color uses validated day ISP. */
++    int rc=-1;
++    hw_active=-1;
++    if(hw_write(HW_IR,"0\n")) goto fail;
++    hw_ir_owned=1;
++    if(!hw_white_manual){if(hw_white(0))goto fail;hw_white_owned=1;}
++    if(mode==1) {
++        if(system("/bin/sh /usr/local/lsc/scripts/ircut-control.sh night")!=0) goto fail;
++        if(ak_vi_switch_mode(0,1)!=0) goto fail;
++        int maximum;
++        if(hw_number("/sys/class/leds/ir_led/max_brightness",&maximum)||maximum<1||maximum>255) goto fail;
++        char b[16]; snprintf(b,sizeof(b),"%d\n",maximum);
++        if(hw_write(HW_IR,b)) goto fail;
++    } else {
++        if(ak_vi_switch_mode(0,0)!=0) goto fail;
++        if(system("/bin/sh /usr/local/lsc/scripts/ircut-control.sh day")!=0) goto fail;
++        if(mode==2 && hw_white(1)) goto fail;
++    }
++    if(orientation_valid&&orientation_explicit)orientation_set(orientation_flip,orientation_mirror);
++    hw_active=mode; hw_transition=time(NULL); hw_hits=0;
++    hw_status(mode==0?"day\n":mode==1?"ir\n":"color\n");
++    fprintf(stderr,"[lsc-vision] mode %d applied; filter position not sensed\n",mode);
++    return 0;
++fail:
++    hw_write(HW_IR,"0\n"); hw_white(0); hw_auto=0; hw_hits=0;
++    hw_status("error\n"); fprintf(stderr,"[lsc-vision] transition failed\n");
++    return rc;
++}
++
++static int read_preference(const char *path,char *b,size_t cap){
++    struct stat s;int f=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++    if(f<0)return errno==ENOENT?0:-1;
++    if(fstat(f,&s)||!S_ISREG(s.st_mode)||s.st_uid!=0||(s.st_mode&077)||
++       s.st_nlink!=1||s.st_size<2||s.st_size>=(off_t)cap){close(f);return -1;}
++    ssize_t n=read(f,b,cap-1);close(f);
++    if(n!=s.st_size||b[n-1]!='\n'||memchr(b,0,n))return -1;
++    b[n-1]=0;return 1;
++}
++static void orientation_load(struct capture_cfg *cfg){
++    char b[16];int rc=read_preference("/etc/config/alixer-orientation",b,sizeof(b));
++    cfg->flip_en=0;cfg->mirror_en=0;
++    if(rc>0){
++        if(!strcmp(b,"rotate180"))cfg->flip_en=cfg->mirror_en=1;
++        else if(!strcmp(b,"flip"))cfg->flip_en=1;
++        else if(!strcmp(b,"mirror"))cfg->mirror_en=1;
++        else if(strcmp(b,"normal"))rc=-1;
++    }
++    orientation_valid=rc>=0;
++    orientation_explicit=rc>0;
++    orientation_flip=cfg->flip_en;orientation_mirror=cfg->mirror_en;
++    hw_state("/tmp/lsc/state/orientation","unknown\n");
++    hw_state("/tmp/lsc/state/orientation-result",rc<0?"invalid\n":"pending\n");
++}
++
++static void orientation_poll(void){
++    char b[16];int rc=hw_read_request("/tmp/lsc/state/orientation.request",b,sizeof(b));
++    if(rc<=0)return;
++    int flip=0,mirror=0;
++    if(!strcmp(b,"rotate180"))flip=mirror=1;
++    else if(!strcmp(b,"flip"))flip=1;
++    else if(!strcmp(b,"mirror"))mirror=1;
++    else if(strcmp(b,"normal"))return;
++    if(!orientation_set(flip,mirror)){orientation_valid=1;orientation_explicit=1;}
++}
++static void vision_start(void){
++    char b[16];int rc=read_preference("/etc/config/alixer-vision",b,sizeof(b));
++    if(!rc)strcpy(b,"auto");
++    if(rc<0){hw_status("invalid-preference\n");return;}
++    if(!strcmp(b,"auto")){
++        int v;if(hw_number(HW_ADC,&v)||v>4095){hw_status("adc-unavailable\n");return;}
++        hw_auto=1;hw_transition=0;hw_status("auto-waiting\n");
++    }else if(!strcmp(b,"day"))hw_apply(0);
++    else if(!strcmp(b,"ir"))hw_apply(1);
++    else if(!strcmp(b,"color"))hw_apply(2);
++    else if(!strcmp(b,"manual"))hw_status("manual\n");
++    else hw_status("invalid-preference\n");
++}
++static void hw_poll(int automatic_tick)
++{
++    char b[24]; int rc=hw_read_request(HW_REQ,b,sizeof(b));
++    if(rc>0) {
++        hw_auto=0; hw_hits=0;
++        if(!strcmp(b,"day")||!strcmp(b,"ir")||!strcmp(b,"color")){hw_white_manual=0;hw_white_off_since=0;}
++        if(!strcmp(b,"day")) hw_apply(0);
++        else if(!strcmp(b,"ir")) hw_apply(1);
++        else if(!strcmp(b,"color")) hw_apply(2);
++        else if(!strcmp(b,"auto")) {
++            int v;
++            if(hw_number(HW_ADC,&v)||v>4095) hw_status("adc-unavailable\n");
++            else { hw_auto=1; hw_transition=0; hw_status("auto-waiting\n"); }
++        } else if(!strcmp(b,"manual")) {
++            /* Stop automation, leave lights in their current states. */
++            hw_status("manual\n");
++        } else hw_status("invalid-request\n");
++    }
++    if(!automatic_tick||!hw_auto) return;
++    /* A lamp shining onto the scene biases the photocell. Preserve AUTO,
++     * hold current day/night while manually lit, then resume after settling. */
++    if(hw_white_manual&&hw_white_off_since==0){hw_hits=0;return;}
++    if(hw_white_off_since&&time(NULL)-hw_white_off_since<10){hw_hits=0;return;}
++    int v, wanted=-1;
++    if(hw_number(HW_ADC,&v)||v>4095) {
++        hw_auto=0; hw_status("adc-unavailable\n"); return;
++    }
++    /* Factory DT thresholds: high=day, low=night. Five polls and 60 s hold. */
++    if(v>=900 && hw_active!=0) wanted=0;
++    else if(v<=400 && hw_active!=1) wanted=1;
++    else if(hw_active<0) wanted=v<650?1:0;
++    if(wanted<0 || (hw_transition && time(NULL)-hw_transition<60)) { hw_hits=0; return; }
++    static int last=-1;
++    if(wanted!=last) { last=wanted; hw_hits=0; }
++    if(++hw_hits>=5) hw_apply(wanted);
++}
++static void hw_shutdown(void)
++{
++    if(hw_ir_owned) hw_write(HW_IR,"0\n");
++    if(hw_white_owned) hw_white(0);
++}
++
++static void hw_white_poll(void)
++{
++    char b[16];int rc=hw_read_request("/tmp/lsc/state/white-light.request",b,sizeof(b));
++    if(rc<=0)return;
++    int pct=-1,en=-1,p,d;
++    if(!strcmp(b,"OFF"))en=0;
++    else if(!strcmp(b,"ON"))en=1;
++    else if(strlen(b)<=3&&strspn(b,"0123456789")==strlen(b)){
++        pct=atoi(b);if(pct<0||pct>100)return;en=pct>0;
++    }else return;
++    if(!en)rc=hw_white(0);
++    else if(hw_number(HW_PWM "period",&p)||p!=1000000||hw_number(HW_PWM "duty_cycle",&d))rc=-1;
++    else{
++        char duty[20];if(pct>=0)d=pct==100?990000:pct*10000;
++        else if(d<=0||d>990000)d=500000;
++        snprintf(duty,sizeof(duty),"%d\n",d);
++        rc=hw_write(HW_PWM "duty_cycle",duty)||hw_write(HW_PWM "enable","1\n");
++    }
++    if(!rc){
++        hw_white_owned=1;hw_white_manual=1;hw_hits=0;
++        hw_white_off_since=en?0:time(NULL);
++    }
++    hw_state("/tmp/lsc/state/white-control-result",rc?"error\n":"ok\n");
++    /* Leave the selected vision policy and the actual ISP mode untouched. */
++}
++static int hw_local_flag(const char *path)
++{
++    struct stat st;int v;
++    return lstat(path,&st)==0&&S_ISREG(st.st_mode)&&st.st_uid==0&&!(st.st_mode&077)&&st.st_nlink==1&&st.st_size==2&&!hw_number(path,&v)&&v==1;
++}
++static int hw_speaker_open=0;
++static time_t hw_speaker_last=0;
++static void hw_speaker_close(void)
++{
++    if(hw_speaker_open){audio_out_shutdown();hw_speaker_open=0;}
++    hw_state("/tmp/lsc/state/speaker-state","idle\n");
++}
++
++static int web_mic=0;
++static uint64_t web_cursor=UINT64_MAX;
++static unsigned char web_chunk[4004];static size_t web_used;
++static uint32_t web_seq;
++static time_t web_until,web_progress;
++static time_t mono_sec(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec;}
++static void web_close(void){
++    if(web_mic){audio_in_release();hw_state("/tmp/lsc/state/microphone-state",audio_in_get_enable()?"enabled\n":"disabled\n");}
++    web_mic=0;web_until=0;web_used=0;web_cursor=UINT64_MAX;
++    unlink("/tmp/lsc/state/microphone.chunk");unlink("/tmp/lsc/state/listen.request");
++}
++static void web_mic_poll(void){
++    char req[8];time_t now=mono_sec();
++    if(hw_read_request("/tmp/lsc/state/listen.request",req,sizeof(req))>0&&!strcmp(req,"1"))web_until=now+3;
++    if(!audio_in_is_available()||now>=web_until){if(web_mic||web_used)web_close();return;}
++    if(!web_mic){if(audio_in_acquire()!=0){hw_state("/tmp/lsc/state/microphone-state","capture-error\n");web_until=0;return;}web_mic=1;web_cursor=UINT64_MAX;web_used=0;web_progress=now;}
++    for(int i=0;i<24;i++){
++        unsigned char b[2048];size_t n=sizeof(b);
++        if(audio_in_read_frame(b,&n,&web_cursor))break;
++        web_progress=now;size_t off=0;
++        while(off<n){
++            size_t take=4000-web_used;if(take>n-off)take=n-off;
++            memcpy(web_chunk+4+web_used,b+off,take);web_used+=take;off+=take;
++            if(web_used==4000){
++                uint32_t v=++web_seq;for(int j=0;j<4;j++)web_chunk[j]=(unsigned char)(v>>(24-8*j));
++                char tmp[]="/tmp/lsc/state/.mic.XXXXXX";int f=mkstemp(tmp);
++                if(f>=0){int ok=write(f,web_chunk,sizeof(web_chunk))==sizeof(web_chunk);if(close(f))ok=0;if(!ok||rename(tmp,"/tmp/lsc/state/microphone.chunk"))unlink(tmp);}
++                web_used=0;hw_state("/tmp/lsc/state/microphone-state","capturing\n");
++            }
++        }
++    }
++    if(web_mic&&now-web_progress>=4){web_close();hw_state("/tmp/lsc/state/microphone-state","capture-error\n");}
++}
++extern size_t lsc_backchannel_read(uint8_t *,size_t,int *);
++static void hw_audio_poll(int mic)
++{
++    (void)mic;
++    int wanted=mic&&auth_is_configured()&&hw_local_flag("/etc/config/alixer-audio-enable");
++    if(wanted!=audio_in_get_enable()){
++        if(!wanted)web_close();
++        audio_in_set_enable(wanted);
++        hw_state("/tmp/lsc/state/microphone-state",wanted?"enabled\n":"disabled\n");
++    }
++    if(wanted)web_mic_poll();
++    else{unlink("/tmp/lsc/state/listen.request");unlink("/tmp/lsc/state/microphone.chunk");}
++
++    const char *path="/tmp/lsc/state/talkback.g711";
++    if(!auth_is_configured()||!hw_local_flag("/etc/config/alixer-speaker-enable")){
++        unlink(path);
++        if(hw_speaker_open)hw_speaker_close();
++        return;
++    }
++    struct stat st;unsigned char b[8000];int busy=0;
++    ssize_t n=(ssize_t)lsc_backchannel_read(b,1600,&busy);
++    if(busy)unlink(path);
++    else{
++        int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++        if(fd>=0){
++            n=-1;
++            if(fstat(fd,&st)==0&&S_ISREG(st.st_mode)&&st.st_uid==0&&!(st.st_mode&077)&&st.st_nlink<=2&&st.st_size>0&&st.st_size<=(off_t)sizeof(b))
++                n=read(fd,b,sizeof(b));
++            close(fd);if(unlink(path))return;
++        }
++    }
++    if(n<=0){
++        if(hw_speaker_open&&time(NULL)-hw_speaker_last>=3)hw_speaker_close();
++        return;
++    }
++    if(!hw_speaker_open){
++        audio_out_set_volume_db(lsc_volume_read());
++        if(audio_out_init()!=0){hw_state("/tmp/lsc/state/speaker-state","error\n");return;}
++        hw_speaker_open=1;
++    }
++    if(audio_out_push_g711(AUDIO_CODEC_G711U,b,(size_t)n)!=0){
++        hw_speaker_close();hw_state("/tmp/lsc/state/speaker-state","error\n");return;
++    }
++    hw_speaker_last=time(NULL);
++    hw_state("/tmp/lsc/state/speaker-state","playing\n");
++}
++
++static int hw_audio_start(void){
++    audio_in_set_aec_enable(0);
++    audio_in_set_enable(0);
++    if(audio_in_init()!=0)return 0;
++    audio_in_set_enable(auth_is_configured()&&hw_local_flag("/etc/config/alixer-audio-enable"));
++    return 1;
++}
+ 
+ /* IPCD_VERSION is defined in ipcd.h */
+ 
+@@ -495,6 +851,13 @@
+ /* ---------------------------------------------------------------- */
+ int main(int argc, char **argv)
+ {
++    /* Read-only CLI introspection must work without hardware or CONFIG. */
++    if(argc==2 && (!strcmp(argv[1],"--version") || !strcmp(argv[1],"-v"))){
++        fprintf(stderr,"ipcd " IPCD_VERSION "\n");return 0;
++    }
++    if(argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))){
++        usage(argv[0]);return 0;
++    }
+     G.boot_time = time(NULL);
+ 
+     /* Layered config: each layer overrides the previous one.
+@@ -508,7 +871,7 @@
+      * has saved a different fps via the web. The persisted config
+      * is only used when the CLI doesn't say otherwise. */
+     capture_cfg_defaults(&g_capture_cfg);
+-    ipcd_cfg_load(&g_capture_cfg);
++    if(ipcd_cfg_load(&g_capture_cfg)!=0){fprintf(stderr,"[cfg] invalid or unavailable credentials/configuration\n");return 1;}
+ 
+     int rc = parse_args(argc, argv);
+     if (rc != 0) return (rc == 1) ? 0 : rc;
+@@ -530,53 +893,65 @@
+     sigaction(SIGINT,  &sa, NULL);
+     signal(SIGPIPE, SIG_IGN);
+ 
+-    /* LEDs: clear initial state. red_led was set by main.sh, leave it
+-     * be (boot indicator). We own blue_led from here on. */
+-    led_set(LED_RED, LED_OFF);
+-	led_set(LED_BLUE, LED_OFF);
+-
+-    /* Modules with one-shot init */
+-    web_init();        /* picks up IPCD_WEB_RUNTIME=1 if set */
++    /* LSC media-only laboratory profile. No network management,
++     HTTP provisioning, GPIO control, or hardware watchdog. */
++    g_capture_cfg.feed_watchdog = 0;
++    g_capture_cfg.ir_enable = 0;
++    orientation_load(&g_capture_cfg);
+     stats_init();
+-    auth_init();       /* loads creds from cfgfile + seeds nonce secret */
+-    onvif_init();      /* WS-Discovery + events subsystem */
+-
+-    /* Speaker for two-way audio talkback. Non-fatal if the SDK
+-     * AO symbols don't resolve — talkback simply won't work but
+-     * everything else continues normally. */
+-    audio_out_init();
+-
+-    /* Mic capture for RTSP audio stream. Must come AFTER
+-     * audio_out_init: the AEC engine needs AO open as far-end
+-     * reference, otherwise echo cancellation has nothing to
+-     * subtract. Non-fatal if it fails — the RTSP stream simply
+-     * won't have audio. */
+-    audio_in_init();
+-
+-    /* HTTP server runs forever; serves the /api/ endpoints in any
+-     * state, the wifi config UI in AP mode, the stats/live UIs in
+-     * STA mode. */
+-    if (http_server_start(HTTP_PORT) != 0) {
+-        fprintf(stderr,
+-            "[main] http_server_start failed: %s\n", strerror(errno));
+-        /* Not fatal — keep going so the user can ssh in */
+-    }
+-
+-    button_thread_start();
+-
+-    mainloop();
+-
+-    /* Shutdown */
+-    fprintf(stderr, "[main] shutting down\n");
+-    g_set_state(PCS_REBOOTING);
+-    onvif_shutdown();
+-    audio_in_shutdown();
+-    audio_out_shutdown();
++    auth_init();
++    int lsc_mic=hw_audio_start();
++    if (capture_start(&g_capture_cfg) != 0) {
++        if(lsc_mic) audio_in_shutdown();
++        fprintf(stderr, "LSC capture startup failed\n");
++        return 3;
++    }
++    /* VI and VENC have both started. OEM applies the effect on active capture. */
++    if(orientation_valid&&orientation_explicit)orientation_set(orientation_flip,orientation_mirror);
++    else if(orientation_valid){
++        hw_state("/tmp/lsc/state/orientation","normal\n");
++        hw_state("/tmp/lsc/state/orientation-result","factory-default\n");
++    }
++    unlink(LSC_ISP_REQUEST);
++    unlink(HW_REQ);
++    unlink("/tmp/lsc/state/white-light.request");
++    unlink("/tmp/lsc/state/talkback.g711");
++    unlink("/tmp/lsc/state/microphone.chunk");unlink("/tmp/lsc/state/listen.request");
++    vision_start();
++    hw_state("/tmp/lsc/state/microphone-state",audio_in_get_enable()?"enabled\n":"disabled\n");
++    hw_state("/tmp/lsc/state/speaker-state","idle\n");
++    stats_sampler_start();
++    for (int i=0; i<20 && g_run && capture_is_running(); i++) {
++        struct stats_snapshot now;
++        stats_get(&now);
++        if ((!g_capture_cfg.enable_main || now.streams[0].total_frames>0) &&
++            (!g_capture_cfg.enable_sub || now.streams[1].total_frames>0)) {
++            if (http_server_start(8080)==0) onvif_wsd_start();
++            break;
++        }
++        sleep(1);
++    }
++    while (g_run && capture_is_running()) {
++        if(!hw_auto) lsc_isp_poll(); else unlink(LSC_ISP_REQUEST);
++        hw_poll(1);
++        orientation_poll();
++        for(int i=0;i<20&&g_run&&capture_is_running();i++){
++            /* Handle explicit vision requests promptly; preserve automatic sampling cadence. */
++            if(access(HW_REQ,F_OK)==0)hw_poll(0);
++            hw_white_poll();
++            hw_audio_poll(lsc_mic);
++            usleep(100000);
++        }
++    }
++    int failed = g_run ? 1 : 0;
++    onvif_wsd_stop();
+     http_server_stop();
+     stats_sampler_stop();
++    web_close();
++    hw_speaker_close();
++    hw_shutdown();
+     capture_stop();
+-    wifi_stop_sta();
+-    wifi_stop_ap();
+-    led_set(LED_BLUE, LED_OFF);
+-    return 0;
+-}
++    if(lsc_mic) audio_in_shutdown();
++    return failed;
++
++}
+--- a/src/ipcd/src/onvif.c
++++ b/src/ipcd/src/onvif.c
+@@ -58,10 +58,10 @@
+ /* ============================================================ */
+ /* Hardcoded device facts                                       */
+ /* ============================================================ */
+-#define ONVIF_MFG          "ipcd"
+-#define ONVIF_MODEL        "AK39EV330"
++#define ONVIF_MFG          "AlixerCam"
++#define ONVIF_MODEL        "LSC3206233"
+ #define ONVIF_FW_VERSION   IPCD_VERSION
+-#define ONVIF_HARDWARE_ID  "ak39ev330-sc2331"
++#define ONVIF_HARDWARE_ID  "ak39ev330-sc2336"
+ #define ONVIF_SERIAL       "0000000001"
+ 
+ /* Profile token strings used in URIs and SOAP responses. Stable
+@@ -177,7 +177,7 @@
+                        int *port)
+ {
+     host_only[0] = 0;
+-    *port = 80;
++    *port = 8080;
+     if (!host_hdr || !*host_hdr) {
+         snprintf(host_only, cap, "0.0.0.0");
+         return;
+@@ -189,7 +189,7 @@
+         memcpy(host_only, host_hdr, L);
+         host_only[L] = 0;
+         *port = atoi(colon + 1);
+-        if (*port <= 0) *port = 80;
++        if (*port <= 0) *port = 8080;
+     } else {
+         snprintf(host_only, cap, "%s", host_hdr);
+     }
+@@ -267,6 +267,10 @@
+ 
+ static size_t op_get_device_information(char *out, size_t cap)
+ {
++    char serial[24] = ONVIF_SERIAL;
++    FILE *mac=fopen("/sys/class/net/wlan0/address","r");
++    if(mac){ unsigned v[6]; if(fscanf(mac,"%2x:%2x:%2x:%2x:%2x:%2x",&v[0],&v[1],&v[2],&v[3],&v[4],&v[5])==6)
++        snprintf(serial,sizeof(serial),"%02x%02x%02x%02x%02x%02x",v[0],v[1],v[2],v[3],v[4],v[5]); fclose(mac); }
+     int n = snprintf(out, cap,
+         SOAP_ENV_OPEN
+         "<tds:GetDeviceInformationResponse>"
+@@ -278,7 +282,7 @@
+         "</tds:GetDeviceInformationResponse>"
+         SOAP_ENV_CLOSE,
+         ONVIF_MFG, ONVIF_MODEL, ONVIF_FW_VERSION,
+-        ONVIF_SERIAL, ONVIF_HARDWARE_ID);
++        serial, ONVIF_HARDWARE_ID);
+     if (n < 0 || (size_t)n >= cap) return 0;
+     return (size_t)n;
+ }
+@@ -286,6 +290,8 @@
+ static size_t op_get_capabilities(char *out, size_t cap,
+                                   const char *host, int port)
+ {
++    char ptz[384]={0};
++    if(lsc_ptz_enabled())snprintf(ptz,sizeof(ptz),"<tt:PTZ><tt:XAddr>http://%s:%d/onvif/ptz_service</tt:XAddr></tt:PTZ>",host,port);
+     int n = snprintf(out, cap,
+         SOAP_ENV_OPEN
+         "<tds:GetCapabilitiesResponse>"
+@@ -312,13 +318,6 @@
+                 "<tt:SAMLToken>false</tt:SAMLToken>"
+                 "<tt:KerberosToken>false</tt:KerberosToken>"                "<tt:RELToken>false</tt:RELToken></tt:Security>"
+             "</tt:Device>"
+-            "<tt:Events>"
+-              "<tt:XAddr>http://%s:%d/onvif/events_service</tt:XAddr>"
+-              "<tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>"
+-              "<tt:WSPullPointSupport>true</tt:WSPullPointSupport>"
+-              "<tt:WSPausableSubscriptionManagerInterfaceSupport>false"
+-              "</tt:WSPausableSubscriptionManagerInterfaceSupport>"
+-            "</tt:Events>"
+             "<tt:Media>"
+               "<tt:XAddr>http://%s:%d/onvif/media_service</tt:XAddr>"
+               "<tt:StreamingCapabilities>"
+@@ -328,13 +327,11 @@
+               "</tt:StreamingCapabilities>"
+             "</tt:Media>"
+ 
+-            "<tt:PTZ>"
+-              "<tt:XAddr>http://%s:%d/onvif/ptz_service</tt:XAddr>"
+-            "</tt:PTZ>"
++        "%s"
+           "</tds:Capabilities>"
+         "</tds:GetCapabilitiesResponse>"
+         SOAP_ENV_CLOSE,
+-        host, port, host, port, host, port,host, port);
++        host, port, host, port,ptz);
+     if (n < 0 || (size_t)n >= cap) return 0;
+     return (size_t)n;
+ }
+@@ -344,6 +341,8 @@
+ {
+     /* GetServices is similar to GetCapabilities but newer (ONVIF
+      * 2.x clients prefer it). We list the same 3 services. */
++    char ptz[384]={0};
++    if(lsc_ptz_enabled())snprintf(ptz,sizeof(ptz),"<tds:Service><tds:Namespace>http://www.onvif.org/ver20/ptz/wsdl</tds:Namespace><tds:XAddr>http://%s:%d/onvif/ptz_service</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>",host,port);
+     int n = snprintf(out, cap,
+         SOAP_ENV_OPEN
+         "<tds:GetServicesResponse>"
+@@ -357,27 +356,12 @@
+             "<tds:XAddr>http://%s:%d/onvif/media_service</tds:XAddr>"
+             "<tds:Version><tt:Major>2</tt:Major><tt:Minor>5</tt:Minor></tds:Version>"
+           "</tds:Service>"
+-          "<tds:Service>"
+-            "<tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace>"
+-            "<tds:XAddr>http://%s:%d/onvif/events_service</tds:XAddr>"
+-            "<tds:Version><tt:Major>2</tt:Major><tt:Minor>5</tt:Minor></tds:Version>"
+-           "</tds:Service>"
+-
+-          "<tds:Service>"
+-
+-            "<tds:Namespace>http://www.onvif.org/ver20/ptz/wsdl</tds:Namespace>"
+-
+-            "<tds:XAddr>http://%s:%d/onvif/ptz_service</tds:XAddr>"
+-
+-            "<tds:Version><tt:Major>2</tt:Major><tt:Minor>5</tt:Minor></tds:Version>"
+-
+-          "</tds:Service>"
+-
++        "%s"
+         "</tds:GetServicesResponse>"
+ 
+         SOAP_ENV_CLOSE,
+ 
+-        host, port, host, port, host, port, host, port);
++        host, port, host, port,ptz);
+        
+     if (n < 0 || (size_t)n >= cap) return 0;
+     return (size_t)n;
+@@ -462,7 +446,7 @@
+     /* Media1 enum is JPEG|MPEG4|H264. Always advertise H264 — see
+      * comment above. */
+     const char *codec_name = "H264";
+-    int gov = fps * 2;
++    int gov = fps;
+     (void)is_h264;  /* in case future code differentiates */
+ 
+     int n = snprintf(out, cap,
+@@ -493,20 +477,11 @@
+               "<tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+             "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
+           "</tt:VideoEncoderConfiguration>"
+-                    "<tt:PTZConfiguration token=\"ptzcfg0\">"
+-            "<tt:Name>ptzcfg0</tt:Name>"
+-            "<tt:UseCount>2</tt:UseCount>"
+-            "<tt:NodeToken>ptznode0</tt:NodeToken>"
+-            "<tt:DefaultAbsolutePantTiltPositionSpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:DefaultAbsolutePantTiltPositionSpace>"
+-            "<tt:DefaultContinuousPanTiltVelocitySpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:DefaultContinuousPanTiltVelocitySpace>"
+-            "<tt:DefaultPTZSpeed><tt:PanTilt x=\"0.5\" y=\"0.5\" space=\"http://www.onvif.org/ver10/tptz/PanTiltSpaces/GenericSpeedSpace\"/></tt:DefaultPTZSpeed>"
+-            "<tt:DefaultPTZTimeout>PT5S</tt:DefaultPTZTimeout>"
+-          "</tt:PTZConfiguration>"
+-        "</trt:%s>",
++        "%s</trt:%s>",
+         wrapper_tag, token, token,
+         venc_token, venc_token,
+-        codec_name, width, height, fps, kbps * 1000, gov,
+-        wrapper_tag);
++        codec_name, width, height, fps, kbps, gov,
++        lsc_ptz_profile_xml(),wrapper_tag);
+     if (n < 0 || (size_t)n >= cap) return 0;
+     return (size_t)n;
+ }
+@@ -658,7 +633,7 @@
+           "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
+         "</trt:%s>",
+         wrapper_tag, v->venc_token, v->venc_token,
+-        v->width, v->height, v->fps, v->kbps * 1000, v->fps * 2,
++        v->width, v->height, v->fps, v->kbps, v->fps,
+         wrapper_tag);
+     if (n < 0 || (size_t)n >= cap) return 0;
+     return (size_t)n;
+@@ -836,12 +811,7 @@
+     /* RTSP URL — the rtsp_server listens on cfg.rtsp_port (default 8554).
+      * If auth is enabled we include user@host so VLC etc. can connect
+      * directly; Frigate ignores embedded creds but accepts them. */
+-    char userpart[80] = {0};
+-    if (auth_is_configured()) {
+-        snprintf(userpart, sizeof(userpart), "%s:%s@",
+-                 auth_get_user(), auth_get_pass());
+-    }
+-
++    const char *userpart = "";
+     int n = snprintf(out, cap,
+         SOAP_ENV_OPEN
+         "<trt:GetStreamUriResponse>"
+@@ -1143,7 +1113,7 @@
+           "<tds:NetworkProtocols>"
+             "<tt:Name>HTTP</tt:Name>"
+             "<tt:Enabled>true</tt:Enabled>"
+-            "<tt:Port>80</tt:Port>"
++            "<tt:Port>8080</tt:Port>"
+           "</tds:NetworkProtocols>"
+           "<tds:NetworkProtocols>"
+             "<tt:Name>RTSP</tt:Name>"
+@@ -1264,6 +1234,33 @@
+         return 0;
+     }
+ 
++    if(!strcmp(service_path,"/onvif/ptz_service")) {
++        if(!lsc_ptz_enabled() || onvif_check_ws_security(body)!=0) {
++            *out_len=emit_fault(out,cap,"Sender:NotAuthorized","PTZ authorization or calibration required");
++        } else {
++            *out_len=onvif_ptz_dispatch(op,body,out,cap);
++            if(!*out_len)*out_len=emit_fault(out,cap,"Receiver:ActionNotSupported",op);
++        }
++        return 0;
++    }
++    static const char *allowed[] = {
++        "GetSystemDateAndTime","GetDeviceInformation","GetCapabilities",
++        "GetServices","GetScopes","GetUsers","GetProfiles","GetProfile",
++        "GetVideoEncoderConfigurations","GetVideoEncoderConfiguration",
++        "GetVideoEncoderConfigurationOptions","GetVideoSourceConfigurations",
++        "GetVideoSourceConfiguration","GetVideoSources","GetStreamUri",
++        "GetSnapshotUri","GetNetworkInterfaces","GetSystemUris",
++        "GetServiceCapabilities","GetHostname","GetNTP","GetDNS",
++        "GetNetworkProtocols","GetDiscoveryMode","GetNetworkDefaultGateway",
++        "GetCertificates","GetCertificatesStatus",NULL
++    };
++    int supported=0;
++    for (int i=0; allowed[i]; i++) if (!strcmp(op,allowed[i])) supported=1;
++    if (!supported || (strcmp(service_path,"/onvif/device_service") &&
++                       strcmp(service_path,"/onvif/media_service"))) {
++        *out_len=emit_fault(out,cap,"Receiver:ActionNotSupported",op);
++        return 0;
++    }
+     char host[80]; int port;
+     split_host(host_header, host, sizeof(host), &port);
+ 
+--- a/src/ipcd/src/onvif_ptz.c
++++ b/src/ipcd/src/onvif_ptz.c
+@@ -1,436 +1,209 @@
+-/*
+- * onvif_ptz.c — ONVIF PTZ service handlers for ipcd.
+- *
+- * Implements the subset of the ONVIF PTZ service that Frigate's
+- * autotracking uses:
+- *
+- *   GetConfigurations / GetConfiguration
+- *   GetConfigurationOptions
+- *   GetNodes / GetNode
+- *   GetStatus
+- *   ContinuousMove   (autotracking's primary command)
+- *   Stop
+- *   AbsoluteMove
+- *   RelativeMove
+- *
+- * ONVIF coordinate space is normalised: pan/tilt positions and
+- * velocities run -1.0..+1.0. We map that onto the motor's raw step
+- * ranges (see ptz_motor.c). PositionSpace / VelocitySpace use the
+- * ONVIF generic spaces.
+- *
+- * This file follows the same conventions as onvif.c: static op_*
+- * functions returning bytes written, hardcoded XML with %s/%f
+- * placeholders, SOAP_ENV_OPEN/CLOSE wrappers. The dispatcher in
+- * onvif.c calls onvif_ptz_dispatch() for the PTZ ops.
+- *
+- * The PTZ config/node/profile tokens must be STABLE (clients cache
+- * them) and the profile must reference the PTZ configuration or
+- * Frigate won't treat the profile as PTZ-capable.
+- */
++/* Calibrated LSC-only ONVIF PTZ. The legacy upstream motor driver is not used. */
++#define _GNU_SOURCE
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <time.h>
++#include <math.h>
++#include "ipcd.h"
++#define S "/tmp/lsc/state/"
++#define TOOL "/usr/local/lsc/bin/lsc-ptz"
++#define ENV "<?xml version=\"1.0\" encoding=\"UTF-8\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tt=\"http://www.onvif.org/ver10/schema\" xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\"><s:Body>"
++#define END "</s:Body></s:Envelope>"
++#define ABS "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"
++#define REL "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace"
++#define VEL "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"
++#define RANGE "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange><tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange>"
++#define SPACES "<tt:AbsolutePanTiltPositionSpace><tt:URI>" ABS "</tt:URI>" RANGE "</tt:AbsolutePanTiltPositionSpace><tt:RelativePanTiltTranslationSpace><tt:URI>" REL "</tt:URI>" RANGE "</tt:RelativePanTiltTranslationSpace><tt:ContinuousPanTiltVelocitySpace><tt:URI>" VEL "</tt:URI>" RANGE "</tt:ContinuousPanTiltVelocitySpace>"
++#define CFG "<tt:Name>LSC PanTilt</tt:Name><tt:UseCount>2</tt:UseCount><tt:NodeToken>ptznode0</tt:NodeToken><tt:DefaultAbsolutePantTiltPositionSpace>" ABS "</tt:DefaultAbsolutePantTiltPositionSpace><tt:DefaultRelativePanTiltTranslationSpace>" REL "</tt:DefaultRelativePanTiltTranslationSpace><tt:DefaultContinuousPanTiltVelocitySpace>" VEL "</tt:DefaultContinuousPanTiltVelocitySpace><tt:DefaultPTZTimeout>PT2S</tt:DefaultPTZTimeout><tt:PanTiltLimits><tt:Range><tt:URI>" ABS "</tt:URI>" RANGE "</tt:Range></tt:PanTiltLimits>"
++#define NODE "<tt:Name>LSC PanTilt</tt:Name><tt:SupportedPTZSpaces>" SPACES "</tt:SupportedPTZSpaces><tt:MaximumNumberOfPresets>4</tt:MaximumNumberOfPresets><tt:HomeSupported>true</tt:HomeSupported>"
++static int flag(const char *p){struct stat s;return !lstat(p,&s)&&S_ISREG(s.st_mode)&&s.st_uid==0&&!(s.st_mode&077);}
++int lsc_ptz_enabled(void){
++    return auth_is_configured()&&access("/tmp/alixer-media-stop",F_OK)!=0;
++}
++static int ptz_ready(void){
++    return lsc_ptz_enabled()&&flag(S "ptz-calibrated")&&flag(S "ptz-network-enable")&&
++           access("/tmp/alixer-ota-stage",F_OK)!=0;
++}
++const char *lsc_ptz_profile_xml(void){
++    return lsc_ptz_enabled()?"<tt:PTZConfiguration token=\"ptzcfg0\">" CFG "</tt:PTZConfiguration>":"";
++}
++static size_t done(int n,size_t cap){return n>0&&(size_t)n<cap?(size_t)n:0;}
++static size_t fault(char *o,size_t c,const char *why){
++    return done(snprintf(o,c,ENV "<s:Fault><s:Code><s:Value>s:Sender</s:Value></s:Code><s:Reason><s:Text xml:lang=\"en\">%s</s:Text></s:Reason></s:Fault>" END,why),c);
++}
++static size_t response(char *o,size_t c,const char *op){
++    return done(snprintf(o,c,ENV "<tptz:%sResponse/>" END,op),c);
++}
++/* Match a local name, not a substring; callers accept only validated tokens. */
++static const char *tag(const char *s,const char *name,const char **end){
++    size_t n=strlen(name);
++    while((s=strchr(s,'<'))){
++        ++s;if(*s=='/'||*s=='?'||*s=='!')continue;
++        const char *a=s,*b=s;
++        while(*b&&*b!='>'&&*b!='/'&&*b!=' '&&*b!='\t'&&*b!='\r'&&*b!='\n'){if(*b==':')a=b+1;++b;}
++        if((size_t)(b-a)==n&&!memcmp(a,name,n)){*end=strchr(b,'>');return *end?b:NULL;}
++        s=b;
++    }
++    return NULL;
++}
++static int value(const char *s,const char *name,char *b,size_t cap){
++    const char *e,*p=tag(s,name,&e);if(!p||e[-1]=='/')return -1;
++    p=e+1;e=strchr(p,'<');if(!e||e[1]!='/'||e==p||(size_t)(e-p)>=cap)return -1;
++    memcpy(b,p,e-p);b[e-p]=0;return 0;
++}
++static int coord(const char *p,const char *e,char axis,double *v){
++    while(p<e){
++        while(p<e&&strchr(" \t\r\n",*p))p++;
++        const char *key=p;while(p<e&&!strchr("= \t\r\n/>",*p))p++;
++        size_t k=p-key;
++        while(p<e&&strchr(" \t\r\n",*p))p++;
++        if(p>=e||*p++!='=')return -1;
++        while(p<e&&strchr(" \t\r\n",*p))p++;
++        if(p>=e||(*p!='"'&&*p!='\''))return -1;
++        char q=*p++;const char *a=p;while(p<e&&*p!=q)p++;
++        if(p>=e)return -1;
++        if(k==1&&*key==axis){
++            char b[40],*tail;if(p==a||(size_t)(p-a)>=sizeof(b))return -1;
++            memcpy(b,a,p-a);b[p-a]=0;errno=0;double x=strtod(b,&tail);
++            if(errno||tail==b||*tail||!isfinite(x)||x< -1.0||x>1.0)return -1;
++            *v=x;return 0;
++        }
++        p++;
++    }
++    return -1;
++}
++static int xy(const char *s,double *x,double *y){
++    const char *end,*p=tag(s,"PanTilt",&end);return !p||coord(p,end,'x',x)||coord(p,end,'y',y)?-1:0;
++}
++static int pos(int axis){
++    const char *p=axis?"/sys/devices/platform/motor1/motor/current_pos":"/sys/devices/platform/motor0/motor/current_pos";
++    FILE *f=fopen(p,"r");int v=-1;
++    if(f){if(fscanf(f,"current-pos:%d",&v)!=1)v=-1;fclose(f);}
++    return v>=100&&v<=(axis?1037:3768)?v:-1;
++}
+ 
+-#include "ipcd.h"
+-#include "ptz_motor.h"
++static int direction(int axis){
++    char b[20]={0};FILE *f=fopen(S "orientation","r");
++    if(f){if(!fgets(b,sizeof(b),f))b[0]=0;fclose(f);}
++    int invert=!strcmp(b,"rotate180\n")||(!axis&&!strcmp(b,"mirror\n"))||(axis&&!strcmp(b,"flip\n"));
++    return (axis?1:-1)*(invert?-1:1);
++}
++static double norm(int axis,int v){return direction(axis)*(2.0*(v-100)/(axis?937:3668)-1.0);}
++static int raw(int axis,double x){x*=direction(axis);return 100+(int)((x+1.0)*(axis?937:3668)/2.0+0.5);}
+ 
+-/* Stable tokens, referenced from the media profile too. */
+-#define PTZ_NODE_TOKEN    "ptznode0"
+-#define PTZ_CONFIG_TOKEN  "ptzcfg0"
++static int preset(int slot,int *p,int *t){
++    char path[80],extra;snprintf(path,sizeof(path),"/etc/config/alixer-ptz-preset-%d",slot);
++    if(!flag(path))return -1;FILE *f=fopen(path,"r");if(!f)return -1;
++    int n=fscanf(f,"%d %d %c",p,t,&extra);fclose(f);
++    return n==2&&*p>=100&&*p<=3768&&*t>=100&&*t<=1037?0:-1;
++}
++static int execute(const char *cmd,const char *a,const char *b,int async){
++    if(!ptz_ready())return -1;
++    if(strcmp(cmd,"stop")&&flag(S "ptz-moving"))return -1;
++    pid_t pid=fork();if(pid<0)return -1;
++    if(!pid){
++        if(async){if(setsid()<0)_exit(1);pid_t ch=fork();if(ch<0)_exit(1);if(ch>0)_exit(0);}
++        int null=open("/dev/null",O_RDWR);
++        if(null<0)_exit(1);for(int i=0;i<3;i++)if(dup2(null,i)<0)_exit(1);
++        for(int i=3;i<256;i++)close(i);
++        execl(TOOL,TOOL,cmd,a,b,(char *)0);_exit(127);
++    }
++    int st;pid_t w;do{w=waitpid(pid,&st,0);}while(w<0&&errno==EINTR);
++    return w==pid&&WIFEXITED(st)&&WEXITSTATUS(st)==0?0:-1;
++}
++/* UsernameToken digest is already verified. Reject duplicate writes during
++ * the complete accepted timestamp window. Never log the digest. */
++static int unique_write(const char *body){
++    static struct {char digest[40];time_t until;} used[128];
++    const char *sec=strstr(body,"Security");if(!sec)return -1;
++    while(sec>body&&*sec!='<')sec--;
++    char d[40];if(value(sec,"Password",d,sizeof(d))||strlen(d)!=28)return -1;
++    struct timespec ts;if(clock_gettime(CLOCK_MONOTONIC,&ts))return -1;
++    int free_slot=-1;
++    for(int i=0;i<128;i++){if(used[i].until<=ts.tv_sec){if(free_slot<0)free_slot=i;}else if(!strcmp(used[i].digest,d))return -1;}
++    if(free_slot<0)return -1;
++    strcpy(used[free_slot].digest,d);used[free_slot].until=ts.tv_sec+601;return 0;
++}
++size_t onvif_ptz_dispatch(const char *op,const char *body,char *o,size_t c){
++    if(!lsc_ptz_enabled())return fault(o,c,"PTZ calibration and authorization required");
++    if(!strcmp(op,"GetNodes")||!strcmp(op,"GetNode")){
++        const char *tagname=!strcmp(op,"GetNodes")?"PTZNode":"PTZNode";
++        return done(snprintf(o,c,ENV "<tptz:%sResponse><tptz:%s token=\"ptznode0\">" NODE "</tptz:%s></tptz:%sResponse>" END,op,tagname,tagname,op),c);
++    }
++    if(!strcmp(op,"GetConfigurations")||!strcmp(op,"GetConfiguration")){
++        const char *t=!strcmp(op,"GetConfigurations")?"PTZConfiguration":"PTZConfiguration";
++        return done(snprintf(o,c,ENV "<tptz:%sResponse><tptz:%s token=\"ptzcfg0\">" CFG "</tptz:%s></tptz:%sResponse>" END,op,t,t,op),c);
++    }
++    if(!strcmp(op,"GetConfigurationOptions"))
++        return done(snprintf(o,c,ENV "<tptz:GetConfigurationOptionsResponse><tptz:PTZConfigurationOptions><tt:Spaces>" SPACES "</tt:Spaces><tt:PTZTimeout><tt:Min>PT0.1S</tt:Min><tt:Max>PT2S</tt:Max></tt:PTZTimeout></tptz:PTZConfigurationOptions></tptz:GetConfigurationOptionsResponse>" END),c);
++    if(!strcmp(op,"GetServiceCapabilities"))
++        return done(snprintf(o,c,ENV "<tptz:GetServiceCapabilitiesResponse><tptz:Capabilities MoveStatus=\"true\" StatusPosition=\"true\" EFlip=\"false\" Reverse=\"false\"/></tptz:GetServiceCapabilitiesResponse>" END),c);
++    char profile[24];
++    if(value(body,"ProfileToken",profile,sizeof(profile))||(strcmp(profile,"main")&&strcmp(profile,"sub")))return fault(o,c,"Invalid profile token");
++    if(!strcmp(op,"GetStatus")){
++        time_t now=time(NULL);struct tm tm;char utc[32];if(!gmtime_r(&now,&tm)||!strftime(utc,sizeof(utc),"%Y-%m-%dT%H:%M:%SZ",&tm))return 0;
++        if(!ptz_ready())return done(snprintf(o,c,ENV "<tptz:GetStatusResponse><tptz:PTZStatus><tt:MoveStatus><tt:PanTilt>UNKNOWN</tt:PanTilt></tt:MoveStatus><tt:Error>Calibration required</tt:Error><tt:UtcTime>%s</tt:UtcTime></tptz:PTZStatus></tptz:GetStatusResponse>" END,utc),c);
++        int p=pos(0),t=pos(1);if(p<0||t<0)return fault(o,c,"Position unavailable");
++        return done(snprintf(o,c,ENV "<tptz:GetStatusResponse><tptz:PTZStatus><tt:Position><tt:PanTilt x=\"%.5f\" y=\"%.5f\" space=\"" ABS "\"/></tt:Position><tt:MoveStatus><tt:PanTilt>%s</tt:PanTilt></tt:MoveStatus><tt:UtcTime>%s</tt:UtcTime></tptz:PTZStatus></tptz:GetStatusResponse>" END,norm(0,p),norm(1,t),flag(S "ptz-moving")?"MOVING":"IDLE",utc),c);
++    }
++    if(!strcmp(op,"GetPresets")){
++        int n=snprintf(o,c,ENV "<tptz:GetPresetsResponse>");if(!done(n,c))return 0;size_t used=n;
++        for(int i=1;i<=4;i++){int p,t;if(preset(i,&p,&t))continue;
++            n=snprintf(o+used,c-used,"<tptz:Preset token=\"%d\"><tt:Name>Preset %d</tt:Name><tt:PTZPosition><tt:PanTilt x=\"%.5f\" y=\"%.5f\" space=\"" ABS "\"/></tt:PTZPosition></tptz:Preset>",i,i,norm(0,p),norm(1,t));
++            if(!done(n,c-used))return 0;used+=n;}
++        n=snprintf(o+used,c-used,"</tptz:GetPresetsResponse>" END);return done(n,c-used)?used+n:0;
++    }
++    if(!ptz_ready())return fault(o,c,"Local calibration and authorization required");
++    if(unique_write(body))return fault(o,c,"Repeated or exhausted authorization");
++    if(!strcmp(op,"Stop"))return execute("stop",NULL,NULL,1)?fault(o,c,"Stop rejected"):response(o,c,op);
++    if(!strcmp(op,"GotoHomePosition"))return execute("home",NULL,NULL,1)?fault(o,c,"Home rejected"):response(o,c,op);
++    if(!strcmp(op,"SetHomePosition"))return execute("home-save",NULL,NULL,0)?fault(o,c,"Save rejected"):response(o,c,op);
+ 
+-/* Re-declared here (onvif.c has the master copies as macros). Keep in
+- * sync with onvif.c. */
+-#define PTZ_SOAP_ENV_OPEN \
+-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" \
+-    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"" \
+-    " xmlns:tt=\"http://www.onvif.org/ver10/schema\"" \
+-    " xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\">" \
+-    "<s:Body>"
+-#define PTZ_SOAP_ENV_CLOSE "</s:Body></s:Envelope>"
+-
+-/* xml_find_text lives in onvif.c/onvif_auth.c; we need a local copy to
+- * pull ProfileToken / velocity numbers out of the request body. Small
+- * enough to duplicate. */
+-static int ptz_xml_find_text(const char *src, const char *localname,
+-                             char *out, size_t cap)
+-{
+-    if (!src || !localname || !out || cap == 0) return -1;
+-    out[0] = 0;
+-    size_t llen = strlen(localname);
+-    const char *p = src;
+-    while ((p = strchr(p, '<')) != NULL) {
+-        p++;
+-        if (*p == '/' || *p == '!' || *p == '?') continue;
+-        const char *name = p;
+-        const char *colon = NULL;
+-        const char *end = name;
+-        while (*end && *end != '>' && *end != ' ' && *end != '/' && *end != '\t') {
+-            if (*end == ':') colon = end;
+-            end++;
++    if(!strcmp(op,"ContinuousMove")){
++        double x,y,seconds=2.0;int p=pos(0),t=pos(1);
++        if(p<0||t<0||xy(body,&x,&y))return fault(o,c,"Invalid velocity or position");
++        char timeout[32];const char *te;
++        if(tag(body,"Timeout",&te)){
++            if(value(body,"Timeout",timeout,sizeof(timeout))||strncmp(timeout,"PT",2))return fault(o,c,"Invalid timeout");
++            char *end;errno=0;seconds=strtod(timeout+2,&end);
++            if(errno||end==timeout+2||strcmp(end,"S")||!isfinite(seconds)||seconds<0.1||seconds>2.0)return fault(o,c,"Timeout outside supported 0.1 to 2 seconds");
+         }
+-        if (!*end) return -1;
+-        const char *local = colon ? colon + 1 : name;
+-        size_t local_len = (size_t)(end - local);
+-        if (local_len == llen && memcmp(local, localname, llen) == 0) {
+-            const char *tag_close = strchr(end, '>');
+-            if (!tag_close) return -1;
+-            if (tag_close[-1] == '/') return 0;
+-            const char *content = tag_close + 1;
+-            const char *content_end = strstr(content, "</");
+-            if (!content_end) return -1;
+-            size_t Lc = (size_t)(content_end - content);
+-            if (Lc >= cap) Lc = cap - 1;
+-            memcpy(out, content, Lc);
+-            out[Lc] = 0;
+-            return 0;
++        if(x==0&&y==0)return execute("stop",NULL,NULL,1)?fault(o,c,"Stop rejected"):response(o,c,op);
++        /* Finite lease, at most 2 s worth of steps, no blind motion.
++         * Scale diagonals to the serial motor controller's combined budget. */
++        double budget=180.0*seconds/(fmax(1.0,fabs(x)+fabs(y)));
++        p+=(int)(direction(0)*x*budget);t+=(int)(direction(1)*y*budget);
++        if(p<100)p=100;if(p>3768)p=3768;if(t<100)t=100;if(t>1037)t=1037;
++        char a[16],b[16];snprintf(a,sizeof(a),"%d",p);snprintf(b,sizeof(b),"%d",t);
++        return execute("goto",a,b,1)?fault(o,c,"Motion rejected"):response(o,c,op);
++    }
++    if(!strcmp(op,"AbsoluteMove")||!strcmp(op,"RelativeMove")){
++        double x,y;int p,t;if(xy(body,&x,&y))return fault(o,c,"Invalid PanTilt");
++        if(!strcmp(op,"AbsoluteMove")){p=raw(0,x);t=raw(1,y);}
++        else{p=pos(0);t=pos(1);if(p<0||t<0)return fault(o,c,"Position unavailable");p+=(int)(direction(0)*x*1834.0);t+=(int)(direction(1)*y*468.5);}
++        if(p<100||p>3768||t<100||t>1037)return fault(o,c,"Target outside calibrated limits");
++        char a[16],b[16];snprintf(a,sizeof(a),"%d",p);snprintf(b,sizeof(b),"%d",t);
++        return execute("goto",a,b,1)?fault(o,c,"Motion rejected"):response(o,c,op);
++    }
++    if(!strcmp(op,"SetPreset")||!strcmp(op,"GotoPreset")||!strcmp(op,"RemovePreset")){
++        char token[8];int slot=0;
++        if(!value(body,"PresetToken",token,sizeof(token))){if(strlen(token)!=1||token[0]<'1'||token[0]>'4')return fault(o,c,"Invalid preset");slot=token[0]-'0';}
++        else if(!strcmp(op,"SetPreset")){for(int i=1;i<=4;i++){int p,t;if(preset(i,&p,&t)){slot=i;break;}}}
++        if(!slot)return fault(o,c,"No preset slot");
++        token[0]='0'+slot;token[1]=0;
++        if(!strcmp(op,"SetPreset")){
++            if(execute("preset-save",token,NULL,0))return fault(o,c,"Save rejected");
++            return done(snprintf(o,c,ENV "<tptz:SetPresetResponse><tptz:PresetToken>%s</tptz:PresetToken></tptz:SetPresetResponse>" END,token),c);
+         }
+-        p = end;
+-    }
+-    return -1;
+-}
+-
+-/* Pull a float attribute (x= or y=) from the first PanTilt element.
+- * ONVIF sends velocity/translation as:
+- *   <tt:PanTilt x="0.5" y="-0.3" xmlns:...="...GenericSpace"/>
+- * We scan for the attribute name within a PanTilt-ish context. */
+-static float find_attr_float(const char *body, const char *elem,
+-                             const char *attr, float dflt)
+-{
+-    /* Find the element (e.g. "PanTilt"). */
+-    const char *e = strstr(body, elem);
+-    if (!e) return dflt;
+-
+-    /* Build the search key "attr=" (e.g. "x=") so we don't match a
+-     * stray 'x' inside xmlns/namespaces. Search only within this
+-     * element's tag (up to the next '>'). */
+-    char key[16];
+-    snprintf(key, sizeof(key), "%s=", attr);
+-
+-    const char *tag_end = strchr(e, '>');
+-    const char *a = strstr(e, key);
+-    if (!a || (tag_end && a > tag_end)) return dflt;
+-
+-    a += strlen(key);                 /* past "x=" */
+-    while (*a == '"' || *a == '\'' || *a == ' ') a++;   /* opening quote */
+-    return (float)atof(a);
+-}
+-
+-/* raw step -> ONVIF normalised -1..+1 for an axis */
+-static float step_to_norm(int axis, int step)
+-{
+-    int lo, hi;
+-    ptz_motor_limits(axis, &lo, &hi);
+-    if (hi <= lo) return 0.0f;
+-    float f = (float)(step - lo) / (float)(hi - lo);   /* 0..1 */
+-    float v = f * 2.0f - 1.0f;                          /* -1..1 */
+-    if (v < -1.0f) v = -1.0f;                           /* clamp: pos may */
+-    if (v >  1.0f) v =  1.0f;                           /* drift past ends */
+-    return v;
+-}
+-
+-/* ONVIF normalised -1..+1 -> raw step for an axis */
+-static int norm_to_step(int axis, float norm)
+-{
+-    int lo, hi;
+-    ptz_motor_limits(axis, &lo, &hi);
+-    if (norm < -1.0f) norm = -1.0f;
+-    if (norm >  1.0f) norm =  1.0f;
+-    float f = (norm + 1.0f) / 2.0f;                    /* 0..1 */
+-    return lo + (int)(f * (float)(hi - lo));
+-}
+-
+-/* ============================================================ */
+-/* GetNodes / GetNode — describe the PT capabilities            */
+-/* ============================================================ */
+-static size_t ptz_node_xml(char *out, size_t cap, const char *wrapper)
+-{
+-    /* One PT node, no zoom. Generic position + velocity spaces,
+-     * ranges -1..1. MaximumNumberOfPresets kept modest. */
+-    int n = snprintf(out, cap,
+-        "<tptz:%s token=\"" PTZ_NODE_TOKEN "\">"
+-          "<tt:Name>PanTilt</tt:Name>"
+-          "<tt:SupportedPTZSpaces>"
+-            "<tt:AbsolutePanTiltPositionSpace>"
+-              "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:URI>"
+-              "<tt:XRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-              "<tt:YRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:YRange>"
+-            "</tt:AbsolutePanTiltPositionSpace>"
+-            "<tt:ContinuousPanTiltVelocitySpace>"
+-              "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:URI>"
+-              "<tt:XRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-              "<tt:YRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:YRange>"
+-            "</tt:ContinuousPanTiltVelocitySpace>"
+-            "<tt:PanTiltSpeedSpace>"
+-              "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/GenericSpeedSpace</tt:URI>"
+-              "<tt:XRange><tt:Min>0.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-            "</tt:PanTiltSpeedSpace>"
+-          "</tt:SupportedPTZSpaces>"
+-          "<tt:MaximumNumberOfPresets>8</tt:MaximumNumberOfPresets>"
+-          "<tt:HomeSupported>true</tt:HomeSupported>"
+-        "</tptz:%s>",
+-        wrapper, wrapper);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-static size_t op_ptz_get_nodes(char *out, size_t cap)
+-{
+-    size_t total = 0;
+-    int n = snprintf(out, cap, PTZ_SOAP_ENV_OPEN "<tptz:GetNodesResponse>");
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    total += (size_t)n;
+-    size_t nn = ptz_node_xml(out + total, cap - total, "PTZNode");
+-    if (!nn) return 0;
+-    total += nn;
+-    n = snprintf(out + total, cap - total,
+-                 "</tptz:GetNodesResponse>" PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap - total) return 0;
+-    return total + (size_t)n;
+-}
+-
+-static size_t op_ptz_get_node(char *out, size_t cap)
+-{
+-    size_t total = 0;
+-    int n = snprintf(out, cap, PTZ_SOAP_ENV_OPEN "<tptz:GetNodeResponse>");
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    total += (size_t)n;
+-    size_t nn = ptz_node_xml(out + total, cap - total, "PTZNode");
+-    if (!nn) return 0;
+-    total += nn;
+-    n = snprintf(out + total, cap - total,
+-                 "</tptz:GetNodeResponse>" PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap - total) return 0;
+-    return total + (size_t)n;
+-}
+-
+-/* ============================================================ */
+-/* GetConfigurations / GetConfiguration                         */
+-/* ============================================================ */
+-static size_t ptz_config_xml(char *out, size_t cap, const char *wrapper)
+-{
+-    int n = snprintf(out, cap,
+-        "<tptz:%s token=\"" PTZ_CONFIG_TOKEN "\">"
+-          "<tt:Name>" PTZ_CONFIG_TOKEN "</tt:Name>"
+-          "<tt:UseCount>2</tt:UseCount>"
+-          "<tt:NodeToken>" PTZ_NODE_TOKEN "</tt:NodeToken>"
+-          "<tt:DefaultAbsolutePanTiltPositionSpace>"
+-            "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"
+-          "</tt:DefaultAbsolutePanTiltPositionSpace>"
+-          "<tt:DefaultRelativePanTiltTranslationSpace>"
+-            "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace"
+-          "</tt:DefaultRelativePanTiltTranslationSpace>"
+-          "<tt:DefaultContinuousPanTiltVelocitySpace>"
+-            "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"
+-          "</tt:DefaultContinuousPanTiltVelocitySpace>"
+-          "<tt:DefaultPTZSpeed>"
+-            "<tt:PanTilt x=\"0.5\" y=\"0.5\" "
+-            "space=\"http://www.onvif.org/ver10/tptz/PanTiltSpaces/GenericSpeedSpace\"/>"
+-          "</tt:DefaultPTZSpeed>"
+-          "<tt:DefaultPTZTimeout>PT5S</tt:DefaultPTZTimeout>"
+-          "<tt:PanTiltLimits>"
+-            "<tt:Range>"
+-              "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:URI>"
+-              "<tt:XRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-              "<tt:YRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:YRange>"
+-            "</tt:Range>"
+-          "</tt:PanTiltLimits>"
+-        "</tptz:%s>",
+-        wrapper, wrapper);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-static size_t op_ptz_get_configurations(char *out, size_t cap)
+-{
+-    size_t total = 0;
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN "<tptz:GetConfigurationsResponse>");
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    total += (size_t)n;
+-    size_t cn = ptz_config_xml(out + total, cap - total, "PTZConfiguration");
+-    if (!cn) return 0;
+-    total += cn;
+-    n = snprintf(out + total, cap - total,
+-                 "</tptz:GetConfigurationsResponse>" PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap - total) return 0;
+-    return total + (size_t)n;
+-}
+-
+-static size_t op_ptz_get_configuration(char *out, size_t cap)
+-{
+-    size_t total = 0;
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN "<tptz:GetConfigurationResponse>");
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    total += (size_t)n;
+-    size_t cn = ptz_config_xml(out + total, cap - total, "PTZConfiguration");
+-    if (!cn) return 0;
+-    total += cn;
+-    n = snprintf(out + total, cap - total,
+-                 "</tptz:GetConfigurationResponse>" PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap - total) return 0;
+-    return total + (size_t)n;
+-}
+-
+-static size_t op_ptz_get_configuration_options(char *out, size_t cap)
+-{
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN
+-        "<tptz:GetConfigurationOptionsResponse>"
+-          "<tptz:PTZConfigurationOptions>"
+-            "<tt:Spaces>"
+-              "<tt:AbsolutePanTiltPositionSpace>"
+-                "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:URI>"
+-                "<tt:XRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-                "<tt:YRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:YRange>"
+-              "</tt:AbsolutePanTiltPositionSpace>"
+-              "<tt:RelativePanTiltTranslationSpace>"
+-                "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace</tt:URI>"
+-                "<tt:XRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-                "<tt:YRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:YRange>"
+-              "</tt:RelativePanTiltTranslationSpace>"
+-              "<tt:ContinuousPanTiltVelocitySpace>"
+-                "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:URI>"
+-                "<tt:XRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-                "<tt:YRange><tt:Min>-1.0</tt:Min><tt:Max>1.0</tt:Max></tt:YRange>"
+-              "</tt:ContinuousPanTiltVelocitySpace>"
+-              "<tt:PanTiltSpeedSpace>"
+-                "<tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/GenericSpeedSpace</tt:URI>"
+-                "<tt:XRange><tt:Min>0.0</tt:Min><tt:Max>1.0</tt:Max></tt:XRange>"
+-              "</tt:PanTiltSpeedSpace>"
+-            "</tt:Spaces>"
+-            "<tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT10S</tt:Max></tt:PTZTimeout>"
+-          "</tptz:PTZConfigurationOptions>"
+-        "</tptz:GetConfigurationOptionsResponse>"
+-        PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-/* ============================================================ */
+-/* GetStatus — current position + movestate                     */
+-/* ============================================================ */
+-static size_t op_ptz_get_status(char *out, size_t cap)
+-{
+-    int pan  = ptz_motor_get_pos(PTZ_AXIS_PAN);
+-    int tilt = ptz_motor_get_pos(PTZ_AXIS_TILT);
+-    float px = step_to_norm(PTZ_AXIS_PAN,  pan  < 0 ? 0 : pan);
+-    float py = step_to_norm(PTZ_AXIS_TILT, tilt < 0 ? 0 : tilt);
+-
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN
+-        "<tptz:GetStatusResponse>"
+-          "<tptz:PTZStatus>"
+-            "<tt:Position>"
+-              "<tt:PanTilt x=\"%.4f\" y=\"%.4f\" "
+-              "space=\"http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace\"/>"
+-            "</tt:Position>"
+-            "<tt:MoveStatus>"
+-              "<tt:PanTilt>IDLE</tt:PanTilt>"
+-            "</tt:MoveStatus>"
+-            "<tt:UtcTime>1970-01-01T00:00:00Z</tt:UtcTime>"
+-          "</tptz:PTZStatus>"
+-        "</tptz:GetStatusResponse>"
+-        PTZ_SOAP_ENV_CLOSE,
+-        px, py);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-/* ============================================================ */
+-/* ContinuousMove / Stop — the autotracking path                */
+-/* ============================================================ */
+-static size_t op_ptz_continuous_move(char *out, size_t cap, const char *body)
+-{
+-    float vx = find_attr_float(body, "PanTilt", "x", 0.0f);
+-    float vy = find_attr_float(body, "PanTilt", "y", 0.0f);
+-    fprintf(stderr, "[ptz] ContinuousMove parsed vx=%.3f vy=%.3f\n", vx, vy);
+-    fflush(stderr);
+-    ptz_motor_continuous(vx, vy);
+-
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN
+-        "<tptz:ContinuousMoveResponse/>"
+-        PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-static size_t op_ptz_stop(char *out, size_t cap)
+-{
+-    ptz_motor_stop();
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN "<tptz:StopResponse/>" PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-/* ============================================================ */
+-/* AbsoluteMove / RelativeMove                                  */
+-/* ============================================================ */
+-static size_t op_ptz_absolute_move(char *out, size_t cap, const char *body)
+-{
+-    float x = find_attr_float(body, "PanTilt", "x", 0.0f);
+-    float y = find_attr_float(body, "PanTilt", "y", 0.0f);
+-    ptz_motor_goto(PTZ_AXIS_PAN,  norm_to_step(PTZ_AXIS_PAN,  x));
+-    ptz_motor_goto(PTZ_AXIS_TILT, norm_to_step(PTZ_AXIS_TILT, y));
+-
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN "<tptz:AbsoluteMoveResponse/>" PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-static size_t op_ptz_relative_move(char *out, size_t cap, const char *body)
+-{
+-    /* Translation is normalised too; scale by full range for a step delta. */
+-    float x = find_attr_float(body, "PanTilt", "x", 0.0f);
+-    float y = find_attr_float(body, "PanTilt", "y", 0.0f);
+-    int plo, phi, tlo, thi;
+-    ptz_motor_limits(PTZ_AXIS_PAN,  &plo, &phi);
+-    ptz_motor_limits(PTZ_AXIS_TILT, &tlo, &thi);
+-    if (x != 0.0f) ptz_motor_move_rel(PTZ_AXIS_PAN,  (int)(x * (phi - plo) / 2));
+-    if (y != 0.0f) ptz_motor_move_rel(PTZ_AXIS_TILT, (int)(y * (thi - tlo) / 2));
+-
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN "<tptz:RelativeMoveResponse/>" PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-/* GetServiceCapabilities — Frigate calls this during PTZ init.
+- * Must return a valid Capabilities response, not a fault. */
+-static size_t op_ptz_get_service_capabilities(char *out, size_t cap)
+-{
+-    int n = snprintf(out, cap,
+-        PTZ_SOAP_ENV_OPEN
+-        "<tptz:GetServiceCapabilitiesResponse>"
+-          "<tptz:Capabilities EFlip=\"false\" Reverse=\"false\" "
+-            "GetCompatibleConfigurations=\"false\" "
+-            "MoveStatus=\"true\" StatusPosition=\"true\"/>"
+-        "</tptz:GetServiceCapabilitiesResponse>"
+-        PTZ_SOAP_ENV_CLOSE);
+-    if (n < 0 || (size_t)n >= cap) return 0;
+-    return (size_t)n;
+-}
+-
+-/* ============================================================ */
+-/* Dispatch — called from onvif.c for PTZ operations            */
+-/* Returns bytes written, or 0 if op not handled here.          */
+-/* ============================================================ */
+-size_t onvif_ptz_dispatch(const char *op, const char *body,
+-                          char *out, size_t cap)
+-{
+-    if      (!strcmp(op, "GetNodes"))          return op_ptz_get_nodes(out, cap);
+-    else if (!strcmp(op, "GetNode"))           return op_ptz_get_node(out, cap);
+-    else if (!strcmp(op, "GetConfigurations")) return op_ptz_get_configurations(out, cap);
+-    else if (!strcmp(op, "GetConfiguration"))  return op_ptz_get_configuration(out, cap);
+-    else if (!strcmp(op, "GetConfigurationOptions")) return op_ptz_get_configuration_options(out, cap);
+-    else if (!strcmp(op, "GetServiceCapabilities")) return op_ptz_get_service_capabilities(out, cap);
+-    else if (!strcmp(op, "GetStatus"))         return op_ptz_get_status(out, cap);
+-    else if (!strcmp(op, "ContinuousMove"))    return op_ptz_continuous_move(out, cap, body);
+-    else if (!strcmp(op, "Stop"))              return op_ptz_stop(out, cap);
+-    else if (!strcmp(op, "AbsoluteMove"))      return op_ptz_absolute_move(out, cap, body);
+-    else if (!strcmp(op, "RelativeMove"))      return op_ptz_relative_move(out, cap, body);
+-    return 0;   /* not a PTZ op we handle */
+-}
++        if(!strcmp(op,"GotoPreset")){int p,t;if(preset(slot,&p,&t))return fault(o,c,"Preset missing");}
++        return execute(!strcmp(op,"GotoPreset")?"preset-goto":"preset-delete",token,NULL,!strcmp(op,"GotoPreset"))?fault(o,c,"Preset action rejected"):response(o,c,op);
++    }
++    return fault(o,c,"Operation not supported");
++}
+--- a/src/ipcd/src/onvif_wsd.c
++++ b/src/ipcd/src/onvif_wsd.c
+@@ -316,11 +316,11 @@
+                   "onvif://www.onvif.org/type/Network_Video_Transmitter "
+                   "onvif://www.onvif.org/Profile/Streaming "
+                   "onvif://www.onvif.org/Profile/S "
+-                  "onvif://www.onvif.org/name/AK39EV330 "
+-                  "onvif://www.onvif.org/hardware/ak39ev330-sc2331 "
++                  "onvif://www.onvif.org/name/LSC3206233 "
++                  "onvif://www.onvif.org/hardware/ak39ev330-sc2336 "
+                   "onvif://www.onvif.org/mac/%s"
+                 "</d:Scopes>"
+-                "<d:XAddrs>http://%s:80/onvif/device_service</d:XAddrs>"
++                "<d:XAddrs>http://%s:8080/onvif/device_service</d:XAddrs>"
+                 "<d:MetadataVersion>1</d:MetadataVersion>"
+               "</d:ProbeMatch>"
+             "</d:ProbeMatches>"
+@@ -366,11 +366,11 @@
+                 "onvif://www.onvif.org/type/Network_Video_Transmitter "
+                 "onvif://www.onvif.org/Profile/Streaming "
+                 "onvif://www.onvif.org/Profile/S "
+-                "onvif://www.onvif.org/name/AK39EV330 "
+-                "onvif://www.onvif.org/hardware/ak39ev330-sc2331 "
++                "onvif://www.onvif.org/name/LSC3206233 "
++                "onvif://www.onvif.org/hardware/ak39ev330-sc2336 "
+                 "onvif://www.onvif.org/mac/%s"
+               "</d:Scopes>"
+-              "<d:XAddrs>http://%s:80/onvif/device_service</d:XAddrs>"
++              "<d:XAddrs>http://%s:8080/onvif/device_service</d:XAddrs>"
+               "<d:MetadataVersion>1</d:MetadataVersion>"
+             "</d:Hello>"
+           "</s:Body>"
+@@ -410,8 +410,8 @@
+                 "onvif://www.onvif.org/type/Network_Video_Transmitter "
+                 "onvif://www.onvif.org/Profile/Streaming "
+                 "onvif://www.onvif.org/Profile/S "
+-                "onvif://www.onvif.org/name/AK39EV330 "
+-                "onvif://www.onvif.org/hardware/ak39ev330-sc2331"
++                "onvif://www.onvif.org/name/LSC3206233 "
++                "onvif://www.onvif.org/hardware/ak39ev330-sc2336"
+               "</d:Scopes>"
+               "<d:MetadataVersion>1</d:MetadataVersion>"
+             "</d:Bye>"
+@@ -616,8 +616,12 @@
+ 
+ int onvif_wsd_start(void)
+ {
+-    make_uuid(g_device_uuid);
+     read_device_mac();
++    unsigned m[6];
++    if (sscanf(g_device_mac,"%2x-%2x-%2x-%2x-%2x-%2x",&m[0],&m[1],&m[2],&m[3],&m[4],&m[5])==6 &&
++        strcmp(g_device_mac,"00-00-00-00-00-00"))
++        snprintf(g_device_uuid,sizeof(g_device_uuid),"a11ce800-3206-4233-8000-%02x%02x%02x%02x%02x%02x",m[0],m[1],m[2],m[3],m[4],m[5]);
++    else make_uuid(g_device_uuid);
+     fprintf(stderr, "[wsd] device uuid=%s mac=%s\n",
+             g_device_uuid, g_device_mac);
+ 
+--- a/src/ipcd/src/rtsp_server.c
++++ b/src/ipcd/src/rtsp_server.c
+@@ -37,6 +37,8 @@
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ #include <sys/time.h>
++#include <sys/stat.h>
++#include <fcntl.h>
+ #include <netinet/in.h>
+ #include <netinet/tcp.h>
+ #include <arpa/inet.h>
+@@ -890,7 +892,15 @@
+         cur = next + 2;
+     }
+ 
+-    return (int)total;
++    size_t body_len=0;
++    for(int i=0;i<out->n_hdrs;i++)if(!strcmp(out->hdr_name[i],"content-length")){
++        const char *q=out->hdr_value[i];char *end;errno=0;
++        unsigned long v=strtoul(q,&end,10);
++        if(errno||end==q||*end||v>4096||total+v>=RTSP_REQ_BUF_LEN)return -1;
++        body_len=(size_t)v;
++    }
++    if(len<total+body_len)return 0;
++    return (int)(total+body_len);
+ }
+ 
+ /* ====================================================================== */
+@@ -929,8 +939,19 @@
+ 
+ /* Build an SDP describing the requested stream. Returns # bytes written
+  * to `out`, or -1 on overflow / no stream. */
++
++static int speaker_allowed(void){
++    struct stat s;char b[3];int f;
++    if(!auth_is_configured()||access("/tmp/alixer-media-stop",F_OK)==0||
++       access("/tmp/alixer-ota-stage",F_OK)==0)return 0;
++    f=open("/etc/config/alixer-speaker-enable",O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++    if(f<0)return 0;
++    int ok=!fstat(f,&s)&&S_ISREG(s.st_mode)&&s.st_uid==0&&!(s.st_mode&077)&&
++       s.st_nlink==1&&s.st_size==2&&read(f,b,3)==2&&b[0]=='1'&&b[1]=='\n';
++    close(f);return ok;
++}
+ static int build_sdp(int stream_idx, const char *server_ip,
+-                      char *out, size_t out_len)
++                      char *out, size_t out_len,int back)
+ {
+     if (stream_idx < 0 || stream_idx >= RTSP_MAX_STREAMS) return -1;
+     struct ring *r = &g_rings[stream_idx];
+@@ -990,6 +1011,7 @@
+             "a=rtpmap:96 H264/90000\r\n"
+             "a=fmtp:96 packetization-mode=1;profile-level-id=%s;"
+                 "sprop-parameter-sets=%s,%s\r\n"
++            "a=recvonly\r\n"
+             "a=control:trackID=0\r\n",
+             server_ip, h264_plid, sps_b64, pps_b64);
+     } else {
+@@ -1003,6 +1025,7 @@
+             "m=video 0 RTP/AVP 96\r\n"
+             "a=rtpmap:96 H265/90000\r\n"
+             "a=fmtp:96 sprop-vps=%s;sprop-sps=%s;sprop-pps=%s\r\n"
++            "a=recvonly\r\n"
+             "a=control:trackID=0\r\n",
+             server_ip, vps_b64, sps_b64, pps_b64);
+     }
+@@ -1015,9 +1038,19 @@
+         int n2 = snprintf(out + n, out_len - n,
+             "m=audio 0 RTP/AVP 0\r\n"
+             "a=rtpmap:0 PCMU/8000/1\r\n"
++            "a=recvonly\r\n"
+             "a=control:trackID=1\r\n");
+         if (n2 < 0 || (size_t)n2 >= out_len - n) return -1;
+         n += n2;
++    }
++    if(back){
++        int n2=snprintf(out+n,out_len-n,
++            "m=audio 0 RTP/AVP 0\r\n"
++            "a=rtpmap:0 PCMU/8000\r\n"
++            "a=sendonly\r\n"
++            "a=control:trackID=2\r\n");
++        if(n2<0||(size_t)n2>=out_len-n)return -1;
++        n+=n2;
+     }
+     return n;
+ }
+@@ -1088,6 +1121,7 @@
+     /* RTSP read buffer (accumulates partial requests). */
+     char   rxbuf[RTSP_REQ_BUF_LEN];
+     size_t rxlen;
++    int back_offered,back_setup,back_rtp,back_rtcp;
+ 
+     /* Track if we've spawned a streamer thread for PLAY. */
+     pthread_t streamer_tid;
+@@ -1129,11 +1163,22 @@
+             status, cseq, extra_hdrs ? extra_hdrs : "");
+     }
+     if (n < 0 || (size_t)n >= sizeof(hdr)) return -1;
+-    if (send(c->conn_fd, hdr, n, MSG_NOSIGNAL) != n) return -1;
+-    if (body && blen > 0) {
+-        if (send(c->conn_fd, body, blen, MSG_NOSIGNAL) != blen) return -1;
+-    }
+-    return 0;
++    /* The audio and video writers use this same lock. Keep an RTSP
++     * response indivisible, including its body, across partial sends. */
++    pthread_mutex_lock(&c->write_mtx);
++    int rc=0;
++    for(int part=0;part<2;part++){
++        const char *b=part?body:hdr;size_t len=part?(size_t)blen:(size_t)n,off=0;
++        while(b&&off<len){
++            ssize_t w=send(c->conn_fd,b+off,len-off,MSG_NOSIGNAL);
++            if(w<0&&errno==EINTR)continue;
++            if(w<=0){rc=-1;break;}off+=(size_t)w;
++        }
++        if(rc)break;
++    }
++    pthread_mutex_unlock(&c->write_mtx);
++    if(rc)shutdown(c->conn_fd,SHUT_RDWR);
++    return rc;
+ }
+ 
+ /* Map URL path to stream index. Returns -1 if no match. */
+@@ -1203,7 +1248,10 @@
+     }
+ 
+     char sdp[2048];
+-    int  n = build_sdp(idx, host_ip, sdp, sizeof(sdp));
++    const char *require=rtsp_get_header(req,"require");
++    c->back_offered=(idx==0&&speaker_allowed()&&
++        ((require&&strstr(require,"www.onvif.org/ver20/backchannel"))||c->back_setup));
++    int n = build_sdp(idx, host_ip, sdp, sizeof(sdp),c->back_offered);
+     if (n < 0) {
+         /* Parameter sets not yet available — ask client to retry. */
+         send_response(c, "503 Service Unavailable", cseq,
+@@ -1304,7 +1352,42 @@
+         return;
+     }
+ 
++
+     const char *transport = rtsp_get_header(req, "transport");
++    if(track<0||track>2||((c->session_id[0])&&c->stream_idx!=idx)){
++        send_response(c,"404 Not Found",cseq,NULL,NULL,NULL);return;
++    }
++    if(track==2){
++        int a=-1,b=-1;const char *iv=transport?strstr(transport,"interleaved="):NULL;
++        if(!c->back_offered||!speaker_allowed()||idx!=0||
++           !transport||!strstr(transport,"RTP/AVP/TCP")||!iv||
++           sscanf(iv+12,"%d-%d",&a,&b)!=2||a<0||a>254||b!=a+1||
++           (c->xport==XPORT_TCP&&(a==c->iv_rtp_chan||b==c->iv_rtp_chan||a==c->iv_rtcp_chan||b==c->iv_rtcp_chan))||
++           (c->audio_setup_done&&c->audio_xport==XPORT_TCP&&(a==c->audio_iv_rtp_chan||b==c->audio_iv_rtp_chan||a==c->audio_iv_rtcp_chan||b==c->audio_iv_rtcp_chan))){
++            fprintf(stderr,"[rtsp] %s return SETUP rejected: unavailable or transport conflict\n",c->peer_str);
++            send_response(c,"461 Unsupported Transport",cseq,NULL,NULL,NULL);return;
++        }
++        if(c->back_setup&&(a!=c->back_rtp||b!=c->back_rtcp)){
++            fprintf(stderr,"[rtsp] %s return SETUP rejected: conflicting renegotiation\n",c->peer_str);
++            send_response(c,"461 Unsupported Transport",cseq,NULL,NULL,NULL);return;
++        }
++        /* go2rtc Reconnect restores existing senders, then AddTrack may
++         * request the same sender again. A repeated identical SETUP in
++         * READY is idempotent, not a second speaker session. */
++        fprintf(stderr,"[rtsp] %s return SETUP %s channel=%d\n",c->peer_str,c->back_setup?"repeated":"accepted",a);
++        c->back_setup=1;c->back_rtp=a;c->back_rtcp=b;c->stream_idx=idx;
++        if(!c->session_id[0])gen_session_id(c->session_id,sizeof(c->session_id));
++        c->state=CS_READY;
++        char h[160];snprintf(h,sizeof(h),"Session: %s;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved=%d-%d\r\n",c->session_id,a,b);
++        send_response(c,"200 OK",cseq,h,NULL,NULL);return;
++    }
++    if(c->back_setup&&transport&&strstr(transport,"RTP/AVP/TCP")){
++        int a=0,b=1;const char *iv=strstr(transport,"interleaved=");
++        if(iv&&sscanf(iv+12,"%d-%d",&a,&b)!=2){send_response(c,"461 Unsupported Transport",cseq,NULL,NULL,NULL);return;}
++        if(a==c->back_rtp||b==c->back_rtp||a==c->back_rtcp||b==c->back_rtcp){
++            send_response(c,"461 Unsupported Transport",cseq,NULL,NULL,NULL);return;
++        }
++    }
+ 
+     /* parse_transport currently writes into the video fields
+      * (c->xport, c->iv_rtp_chan, c->udp_rtp_addr, etc.). For an
+@@ -1320,7 +1403,6 @@
+     int  pre_udp_rtcp_fd = c->udp_rtcp_fd;
+     struct sockaddr_in pre_udp_rtp_addr  = c->udp_rtp_addr;
+     struct sockaddr_in pre_udp_rtcp_addr = c->udp_rtcp_addr;
+-    int video_was_setup = (pre_xport != XPORT_NONE);
+ 
+     if (parse_transport(c, transport) < 0) {
+         send_response(c, "461 Unsupported Transport", cseq, NULL, NULL, NULL);
+@@ -1338,9 +1420,9 @@
+         c->audio_udp_rtcp_addr = c->udp_rtcp_addr;
+         c->audio_setup_done    = 1;
+ 
+-        /* Restore video fields if they had been set by an earlier
+-         * SETUP (typical sequence: SETUP video then SETUP audio). */
+-        if (video_was_setup) {
++        /* Restore video fields even if there is no video track. Audio-only
++         * clients must not spawn a video streamer on the audio channel. */
++        {
+             c->xport         = pre_xport;
+             c->iv_rtp_chan   = pre_iv_rtp;
+             c->iv_rtcp_chan  = pre_iv_rtcp;
+@@ -1459,7 +1541,8 @@
+             c->peer_str, c->stream_idx == 0 ? "main" : "sub",
+             (unsigned)c->initial_seq, (unsigned)c->rtp_ts_base);
+ 
+-    if (pthread_create(&c->streamer_tid, NULL, streamer_thread, c) == 0) {
++    if (c->xport==XPORT_NONE) { /* speaker/audio-only session */ }
++    else if (pthread_create(&c->streamer_tid, NULL, streamer_thread, c) == 0) {
+         c->streamer_started = 1;
+     } else {
+         fprintf(stderr, "[rtsp] %s failed to start streamer thread\n",
+@@ -1489,6 +1572,8 @@
+     snprintf(extra, sizeof(extra), "Session: %s\r\n", c->session_id);
+     send_response(c, "200 OK", cseq, extra, NULL, NULL);
+     c->state = CS_READY;
++    if(c->streamer_started){pthread_join(c->streamer_tid,NULL);c->streamer_started=0;}
++    if(c->audio_streamer_started){pthread_join(c->audio_streamer_tid,NULL);c->audio_streamer_started=0;}
+ }
+ 
+ static void handle_teardown(struct client_ctx *c, const struct rtsp_request *req,
+@@ -2038,10 +2123,11 @@
+      * burn CPU; if too slowly, we add latency. The ramp avoids
+      * tight-looping when the chain is slow to start producing. */
+     int empty_streak = 0;
+-
+-    while (!g_shutdown && c->state == CS_PLAYING) {
++    uint64_t audio_cursor=UINT64_MAX;
++
++    while (!g_shutdown && c->state == CS_PLAYING && audio_in_is_available()) {
+         size_t got = sizeof(pcm_frame);
+-        int rc = audio_in_get_frame(pcm_frame, &got);
++        int rc = audio_in_read_frame(pcm_frame,&got,&audio_cursor);
+         if (rc != 0 || got == 0) {
+             empty_streak++;
+             if (empty_streak < 5) {
+@@ -2071,10 +2157,15 @@
+             iv_pkt[3] = (uint8_t)(total & 0xff);
+             memcpy(iv_pkt + IV_HDR_LEN, rtp_pkt, total);
+             pthread_mutex_lock(&c->write_mtx);
+-            ssize_t s = send(c->conn_fd, iv_pkt, IV_HDR_LEN + total,
+-                             MSG_NOSIGNAL);
++            size_t off=0,bytes=IV_HDR_LEN+total;
++            while(off<bytes){
++                ssize_t sent=send(c->conn_fd,iv_pkt+off,bytes-off,MSG_NOSIGNAL);
++                if(sent<0&&errno==EINTR)continue;
++                if(sent<=0)break;
++                off+=(size_t)sent;
++            }
+             pthread_mutex_unlock(&c->write_mtx);
+-            if (s != (ssize_t)(IV_HDR_LEN + total)) break;
++            if(off!=bytes){shutdown(c->conn_fd,SHUT_RDWR);break;}
+         } else {
+             ssize_t s = sendto(c->audio_udp_rtp_fd, rtp_pkt, total, 0,
+                                (struct sockaddr *)&c->audio_udp_rtp_addr,
+@@ -2462,6 +2553,60 @@
+     return 0;
+ }
+ 
++
++static pthread_mutex_t back_lock=PTHREAD_MUTEX_INITIALIZER;
++static struct client_ctx *back_owner;
++static uint8_t back_queue[3200];
++static size_t back_len;
++static uint64_t back_last;
++static uint64_t back_now(void){
++    struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;
++    return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000;
++}
++static void back_reset_locked(void){back_owner=NULL;back_len=0;back_last=0;}
++static void back_release(struct client_ctx *c){
++    pthread_mutex_lock(&back_lock);
++    if(back_owner==c)back_reset_locked();
++    pthread_mutex_unlock(&back_lock);
++}
++static size_t pcmu_payload(const uint8_t *p,size_t n,size_t *off){
++    if(n<12||(p[0]>>6)!=2||(p[1]&127)!=0)return 0;
++    size_t h=12+4*(p[0]&15);if(h>n)return 0;
++    if(p[0]&16){
++        if(n-h<4)return 0;
++        size_t ext=4+4*((unsigned)p[h+2]*256+p[h+3]);
++        if(ext>n-h)return 0;h+=ext;
++    }
++    if(p[0]&32){unsigned pad=p[n-1];if(!pad||pad>n-h)return 0;n-=pad;}
++    if(n<=h||n-h>1600)return 0;
++    *off=h;return n-h;
++}
++static void back_packet(struct client_ctx *c,const uint8_t *p,size_t n){
++    if(c->state!=CS_PLAYING||!c->back_setup||!speaker_allowed())return;
++    size_t off,z=pcmu_payload(p,n,&off);if(!z)return;
++    uint64_t now=back_now();if(!now)return;
++    pthread_mutex_lock(&back_lock);
++    if(back_owner&&now-back_last>1200)back_reset_locked();
++    if(!back_owner)back_owner=c;
++    if(back_owner==c){
++        back_last=now;
++        if(z<=sizeof(back_queue)-back_len){
++            memcpy(back_queue+back_len,p+off,z);back_len+=z;
++        }
++    }
++    pthread_mutex_unlock(&back_lock);
++}
++size_t lsc_backchannel_read(uint8_t *b,size_t max,int *busy){
++    uint64_t now=back_now();size_t n=0;
++    pthread_mutex_lock(&back_lock);
++    if(!now||!speaker_allowed()||(back_owner&&now-back_last>1200))back_reset_locked();
++    *busy=back_owner!=NULL;
++    if(back_len&&*busy){
++        n=back_len<max?back_len:max;memcpy(b,back_queue,n);
++        memmove(back_queue,back_queue+n,back_len-n);back_len-=n;
++    }
++    pthread_mutex_unlock(&back_lock);return n;
++}
+ /* Main per-client loop. Reads requests, dispatches handlers, exits on
+  * connection close, TEARDOWN, or shutdown. */
+ static void serve_client(int conn_fd, const char *peer_str)
+@@ -2500,6 +2645,18 @@
+ 
+         /* Parse as many full requests as we have buffered. */
+         while (c.rxlen > 0) {
++            /* RTP/RTCP interleaving is binary framing, not an RTSP header.
++             * Ignore RTCP, and accept only the negotiated return RTP channel. */
++            if(c.rxbuf[0]=='$'){
++                if(c.rxlen<4)break;
++                const uint8_t *q=(const uint8_t *)c.rxbuf;
++                size_t len=(size_t)q[2]*256+q[3],frame=len+4;
++                if(frame>=sizeof(c.rxbuf))goto done;
++                if(c.rxlen<frame)break;
++                if(c.back_setup&&q[1]==c.back_rtp)back_packet(&c,q+4,len);
++                memmove(c.rxbuf,c.rxbuf+frame,c.rxlen-frame);
++                c.rxlen-=frame;c.rxbuf[c.rxlen]=0;continue;
++            }
+             struct rtsp_request req;
+             int consumed = rtsp_parse(c.rxbuf, c.rxlen, &req);
+             if (consumed == 0) break;          /* need more bytes */
+@@ -2511,12 +2668,14 @@
+             /* Slide remaining bytes down. */
+             size_t left = c.rxlen - (size_t)consumed;
+             memmove(c.rxbuf, c.rxbuf + consumed, left);
+-            c.rxlen = left;
++            c.rxlen = left;c.rxbuf[c.rxlen]=0;
++            if(c.state!=CS_PLAYING)back_release(&c);
+             if (hr < 0) goto done;
+         }
+     }
+ 
+ done:
++    back_release(&c);
+     if (c.streamer_started) {
+         c.state = CS_INIT;
+         pthread_join(c.streamer_tid, NULL);
+@@ -2529,7 +2688,6 @@
+     if (c.udp_rtcp_fd >= 0) close(c.udp_rtcp_fd);
+     if (c.audio_udp_rtp_fd  > 0) close(c.audio_udp_rtp_fd);
+     if (c.audio_udp_rtcp_fd > 0) close(c.audio_udp_rtcp_fd);
+-    close(conn_fd);
+     pthread_mutex_destroy(&c.write_mtx);
+     fprintf(stderr, "[rtsp] %s disconnected\n", peer_str);
+ }
+@@ -2542,6 +2700,8 @@
+ static pthread_t       g_accept_tid;
+ static int             g_client_count = 0;     /* atomic via g_client_mtx */
+ static pthread_mutex_t g_client_mtx = PTHREAD_MUTEX_INITIALIZER;
++#define LSC_CLIENT_LIMIT 8
++static int g_client_fds[LSC_CLIENT_LIMIT];
+ 
+ /* Per-client thread: takes ownership of the connection fd and the
+  * peer-string, bumps the client counter, runs serve_client, and
+@@ -2553,18 +2713,17 @@
+ struct client_arg {
+     int  conn_fd;
+     char peer_str[64];
++    int slot;
+ };
+ 
+ static void *client_thread(void *arg)
+ {
+     struct client_arg *ca = arg;
++    serve_client(ca->conn_fd, ca->peer_str);
++
+     pthread_mutex_lock(&g_client_mtx);
+-    g_client_count++;
+-    pthread_mutex_unlock(&g_client_mtx);
+-
+-    serve_client(ca->conn_fd, ca->peer_str);
+-
+-    pthread_mutex_lock(&g_client_mtx);
++    close(ca->conn_fd);
++    g_client_fds[ca->slot]=-1;
+     if (g_client_count > 0) g_client_count--;
+     pthread_mutex_unlock(&g_client_mtx);
+     free(ca);
+@@ -2605,7 +2764,11 @@
+             close(conn);
+             continue;
+         }
+-        ca->conn_fd = conn;
++        ca->conn_fd = conn;ca->slot=-1;
++        pthread_mutex_lock(&g_client_mtx);
++        for(int i=0;i<LSC_CLIENT_LIMIT;i++)if(g_client_fds[i]<0){ca->slot=i;g_client_fds[i]=conn;g_client_count++;break;}
++        pthread_mutex_unlock(&g_client_mtx);
++        if(ca->slot<0){close(conn);free(ca);continue;}
+         snprintf(ca->peer_str, sizeof(ca->peer_str), "%s", peer_str);
+ 
+         pthread_t tid;
+@@ -2615,7 +2778,9 @@
+         if (pthread_create(&tid, &at, client_thread, ca) != 0) {
+             fprintf(stderr,
+                 "[rtsp] %s pthread_create failed, dropping\n", peer_str);
+-            close(conn);
++            pthread_mutex_lock(&g_client_mtx);
++            close(conn);g_client_fds[ca->slot]=-1;g_client_count--;
++            pthread_mutex_unlock(&g_client_mtx);
+             free(ca);
+         } else {
+             fprintf(stderr, "[rtsp] %s connected\n", peer_str);
+@@ -2641,6 +2806,7 @@
+     g_shutdown = 0;
+     pthread_mutex_lock(&g_client_mtx);
+     g_client_count = 0;
++    for(int i=0;i<LSC_CLIENT_LIMIT;i++)g_client_fds[i]=-1;
+     pthread_mutex_unlock(&g_client_mtx);
+ 
+     /* Initialize per-stream rings with their codec. */
+@@ -2705,6 +2871,9 @@
+         g_listen_fd = -1;
+     }
+     pthread_join(g_accept_tid, NULL);
++    pthread_mutex_lock(&g_client_mtx);
++    for(int i=0;i<LSC_CLIENT_LIMIT;i++)if(g_client_fds[i]>=0)shutdown(g_client_fds[i],SHUT_RDWR);
++    pthread_mutex_unlock(&g_client_mtx);
+ 
+     /* Now wait (briefly) for any in-flight client_thread to drain.
+      * They observe g_shutdown via the streamer loop's
+@@ -2715,7 +2884,7 @@
+      * detached) but ring_destroy below may pull the rug out from
+      * under it. In practice this never happens because all
+      * blocking I/O in serve_client uses short timeouts. */
+-    int grace_ms = 2000;
++    int grace_ms = 8000;
+     while (grace_ms > 0) {
+         pthread_mutex_lock(&g_client_mtx);
+         int n = g_client_count;
+@@ -2731,7 +2900,8 @@
+         if (n > 0) {
+             fprintf(stderr,
+                 "[rtsp] shutdown: %d client(s) still active after grace, "
+-                "forcing\n", n);
++                "exiting media process safely\n", n);
++            _exit(70);
+         }
+     }
+ 
+--- a/src/ipcd/src/snapshot.c
++++ b/src/ipcd/src/snapshot.c
+@@ -142,7 +142,7 @@
+ /* How long the JPEG channel stays open after the last request before
+  * we tear it down. Frigate's default snapshot interval is 5s, so 30s
+  * comfortably covers normal usage and one-off ONVIF probes. */
+-#define SNAPSHOT_TTL_MS         30000
++#define SNAPSHOT_TTL_MS         5000
+ 
+ /* JPEG cache: serve stale frames up to this age without re-encoding.
+  * Two clients hitting at the same moment get the same JPEG; bursts
+@@ -182,6 +182,7 @@
+ 
+     sn_state_t       state;
+     int              vi_chn_id;      /* set by snapshot_init */
++    int              jpeg_venc_id;
+     int              consecutive_fails;
+ 
+     /* "Pending request" flag: set by snapshot_get_jpeg, cleared by
+@@ -299,20 +300,14 @@
+         return -1;
+     }
+ 
+-    /* Stash the active venc_id in shared state. The .chn_id we'll
+-     * use when pulling stream is the same. */
+-    g_sn.vi_chn_id = g_sn.vi_chn_id;  /* unchanged */
+-    /* We don't track venc_id in sn_t separately because we always
+-     * use SNAPSHOT_VENC_ID — but keep this comment as a reminder
+-     * that if the SDK starts reassigning, we must update.
+-     */
++    g_sn.jpeg_venc_id = venc_id;
+     return 0;
+ }
+ 
+ static void jpeg_channel_close(void)
+ {
+     struct sn_chn src = { SNAPSHOT_VI_SRC_TYPE,    g_sn.vi_chn_id };
+-    struct sn_chn dst = { SNAPSHOT_VENC_DST_TYPE,  SNAPSHOT_VENC_ID };
++    struct sn_chn dst = { SNAPSHOT_VENC_DST_TYPE,  g_sn.jpeg_venc_id };
+ 
+     /* Order: deactivate -> unbind -> close. */
+     int rc = ak_app_video_set_dst_chn_active(&dst, 0);
+@@ -323,7 +318,7 @@
+     if (rc != 0) {
+         fprintf(stderr, "[snap] unbind VI->JPEG rc=0x%x\n", rc);
+     }
+-    rc = ak_venc_close(SNAPSHOT_VENC_ID);
++    rc = ak_venc_close(g_sn.jpeg_venc_id);
+     if (rc != 0) {
+         fprintf(stderr, "[snap] ak_venc_close(JPEG) rc=0x%x\n", rc);
+     }
+@@ -345,7 +340,7 @@
+      * inside the kernel waiting for the next encoded frame. */
+     pthread_mutex_unlock(&g_sn.mtx);
+ 
+-    struct sn_chn dst = { SNAPSHOT_VENC_DST_TYPE, SNAPSHOT_VENC_ID };
++    struct sn_chn dst = { SNAPSHOT_VENC_DST_TYPE, g_sn.jpeg_venc_id };
+     struct sn_video_stream vs;
+     long deadline = now_ms() + 1500;     /* 1.5s to grab a frame */
+ 
+@@ -358,10 +353,15 @@
+         int rc = ak_app_video_venc_get_stream(&dst, &vs);
+         if (rc == 0 && vs.data && vs.len > 0) {
+             /* Copy out before releasing — the SDK reclaims vs.data */
+-            jpeg_len = vs.len;
++            if (vs.len < 4 || vs.len > 1024*1024) {
++            ak_venc_release_stream(g_sn.jpeg_venc_id,&vs);
++            pthread_mutex_lock(&g_sn.mtx);
++            return -1;
++        }
++        jpeg_len = vs.len;
+             jpeg_buf = malloc(jpeg_len);
+             if (jpeg_buf) memcpy(jpeg_buf, vs.data, jpeg_len);
+-            ak_venc_release_stream(SNAPSHOT_VENC_ID, &vs);
++            ak_venc_release_stream(g_sn.jpeg_venc_id, &vs);
+             if (!jpeg_buf) {
+                 /* OOM. Treat as a transient error. */
+                 pthread_mutex_lock(&g_sn.mtx);
+@@ -661,6 +661,7 @@
+ 
+ int snapshot_is_available(void)
+ {
++    if (g_sn.state == SN_STATE_UNINIT) return 0;
+     pthread_mutex_lock(&g_sn.mtx);
+     int ok = (g_sn.state == SN_STATE_IDLE ||
+               g_sn.state == SN_STATE_CHANNEL_OPEN);
+--- a/src/ipcd/src/stats.c
++++ b/src/ipcd/src/stats.c
+@@ -30,6 +30,7 @@
+ #include <errno.h>
+ #include <pthread.h>
+ #include <sys/stat.h>
++#include <fcntl.h>
+ 
+ #include "ipcd.h"
+ 
+@@ -159,15 +160,45 @@
+     pthread_mutex_unlock(&S.mtx);
+ }
+ 
++
++#ifndef LSC_PERF_EXPORT
++#define LSC_PERF_EXPORT "/tmp/lsc/state/performance-media"
++#endif
++static void performance_export(void)
++{
++    struct timespec now;
++    struct live_counters total[2];
++    int enabled[2];
++    if(clock_gettime(CLOCK_MONOTONIC,&now))return;
++    pthread_mutex_lock(&S.mtx);
++    for(int i=0;i<2;i++){total[i]=S.live[i];enabled[i]=S.scfg[i].enabled;}
++    pthread_mutex_unlock(&S.mtx);
++    int clients=rtsp_server_active_clients();
++    if(clients<0||clients>64)return;
++    char tmp[]=LSC_PERF_EXPORT ".XXXXXX";
++    int fd=mkstemp(tmp);
++    if(fd<0)return;
++    FILE *f=fdopen(fd,"w");
++    if(!f){close(fd);unlink(tmp);return;}
++    int ok=fprintf(f,"v1 %ld %ld %d %u %llu %u %d %u %llu %u %d\n",
++        (long)now.tv_sec,(long)getpid(),
++        enabled[0],total[0].total_frames,(unsigned long long)total[0].total_bytes,total[0].total_push_fails,
++        enabled[1],total[1].total_frames,(unsigned long long)total[1].total_bytes,total[1].total_push_fails,
++        clients)>0;
++    if(fclose(f))ok=0;
++    if(!ok||rename(tmp,LSC_PERF_EXPORT))unlink(tmp);
++}
+ static void *sampler_thread(void *arg)
+ {
+     (void)arg;
++    unsigned perf_ticks=0;
+     /* Align to next second boundary so the sparkline ticks
+      * predictably (cosmetic). */
+     while (S.sampler_run) {
+         sleep(1);
+         if (!S.sampler_run) break;
+         sample_tick();
++        if(++perf_ticks>=10){perf_ticks=0;performance_export();}
+     }
+     return NULL;
+ }
+--- /dev/null
++++ b/src/ipcd/src/lsc_credentials.h
+@@ -0,0 +1,99 @@
++/* Shared LSC password policy; no shell expansion, no lossy INI parsing.
++ * UTF-8: 6 Unicode code points minimum, 64 encoded bytes maximum.
++ * Passwords can contain spaces, '#', '=', quotes and backslashes.
++ * NUL, line endings and control characters are not password characters. */
++#ifndef LSC_CREDENTIALS_H
++#define LSC_CREDENTIALS_H
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <stdint.h>
++#include <errno.h>
++#define LSC_USER_MAX 32
++#define LSC_PASS_MAX 64
++static int lsc_user_valid(const char *s){
++    size_t n=strlen(s);
++    return n>=1&&n<=LSC_USER_MAX&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")==n;
++}
++static int lsc_pass_valid(const char *s){
++    size_t bytes=strlen(s),i=0,n=0;
++    if(bytes<6||bytes>LSC_PASS_MAX)return 0;
++    const unsigned char *p=(const unsigned char*)s;
++    while(i<bytes){
++        uint32_t cp=p[i++];unsigned more=0;uint32_t min=0;
++        if(cp<0x80){}
++        else if(cp>=0xc2&&cp<=0xdf){cp&=31;more=1;min=0x80;}
++        else if(cp>=0xe0&&cp<=0xef){cp&=15;more=2;min=0x800;}
++        else if(cp>=0xf0&&cp<=0xf4){cp&=7;more=3;min=0x10000;}
++        else return 0;
++        if(i+more>bytes)return 0;
++        while(more--){unsigned b=p[i++];if((b&0xc0)!=0x80)return 0;cp=(cp<<6)|(b&63);}
++        if(cp<min||cp>0x10ffff||(cp>=0xd800&&cp<=0xdfff)||cp<32||(cp>=127&&cp<=159))return 0;
++        ++n;
++    }
++    return n>=6;
++}
++/* Identify exact key, not comments or substrings. Legacy "http_pass = "
++ * has one formatting space after '='; canonical "http_pass=" preserves
++ * every subsequent byte, including leading and trailing spaces. */
++static int lsc_credential_key(const char *line,const char **value){
++    const char *a=line,*eq=strchr(line,'='),*b;
++    if(!eq)return 0;
++    while(a<eq&&(*a==' '||*a=='\t'))a++;
++    b=eq;while(b>a&&(b[-1]==' '||b[-1]=='\t'))b--;
++    size_t n=(size_t)(b-a);int key=0;
++    if(n==9&&!memcmp(a,"http_user",9))key=1;
++    if(n==9&&!memcmp(a,"http_pass",9))key=2;
++    if(key&&value){
++        const char *v=eq+1;
++        if(key==2&&b!=eq&&*v==' ')v++;
++        *value=v;
++    }
++    return key;
++}
++static void lsc_erase(void *p,size_t n){volatile unsigned char *q=p;while(n--)*q++=0;}
++/* 0: both keys absent; 1: complete valid pair; -1: invalid/unreadable.
++ * Never silently fall back to unauthenticated mode on invalid input. */
++static int lsc_credentials_read(const char *path,char user[33],char pass[65]){
++    struct stat st;int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++    char line[512];int nu=0,np=0,rc=-1;
++    user[0]=pass[0]=0;
++    if(fd<0)return -1;
++    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||(st.st_mode&077)||st.st_size<=0||st.st_size>8192){close(fd);return -1;}
++    FILE *f=fdopen(fd,"r");if(!f){close(fd);return -1;}
++    /* fgetc detects embedded NUL rather than allowing a truncated password. */
++    size_t n=0;int ch;
++    for(;;){
++        ch=fgetc(f);
++        if(ch==0)goto out;
++        if(ch=='\n'||ch==EOF){
++            if(ch==EOF&&ferror(f))goto out;
++            if(ch==EOF&&!n)break;
++            if(n&&line[n-1]=='\r'&&ch=='\n')n--;
++            line[n]=0;
++            const char *v=NULL;int k=lsc_credential_key(line,&v);
++            if(k==1){
++                while(*v==' '||*v=='\t')v++;
++                char *e=(char*)v+strlen(v);while(e>v&&(e[-1]==' '||e[-1]=='\t'))*--e=0;
++                if(nu++||!lsc_user_valid(v))goto out;
++                strcpy(user,v);
++            }else if(k==2){
++                if(np++||!lsc_pass_valid(v))goto out;
++                strcpy(pass,v);
++            }
++            lsc_erase(line,sizeof(line));n=0;
++            if(ch==EOF)break;
++        }else{
++            if(n>=sizeof(line)-1)goto out;
++            line[n++]=(char)ch;
++        }
++    }
++    rc=(!nu&&!np)?0:(nu==1&&np==1)?1:-1;
++out:
++    lsc_erase(line,sizeof(line));fclose(f);
++    if(rc!=1){lsc_erase(user,33);lsc_erase(pass,65);}
++    return rc;
++}
++#endif
+--- /dev/null
++++ b/src/ipcd/src/lsc-speaker-volume.h
+@@ -0,0 +1,27 @@
++#ifndef LSC_SPEAKER_VOLUME_H
++#define LSC_SPEAKER_VOLUME_H
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#ifndef LSC_VOLUME_PATH
++#define LSC_VOLUME_PATH "/etc/config/alixer-speaker-volume-db"
++#endif
++#define LSC_VOLUME_DEFAULT (-24)
++static int lsc_volume_valid(const char *s){
++ if(!strcmp(s,"0"))return 1;
++ size_t n=strlen(s);
++ return n>=2&&n<=3&&s[0]=='-'&&s[1]>='1'&&s[1]<='9'&&
++        strspn(s+1,"0123456789")==n-1&&atoi(s)>=-40;
++}
++static int lsc_volume_read(void){
++ char b[8];struct stat st;int fd=open(LSC_VOLUME_PATH,O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
++ if(fd<0)return LSC_VOLUME_DEFAULT;
++ if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||(st.st_mode&077)||st.st_nlink!=1||
++    st.st_size<2||st.st_size>4){close(fd);return LSC_VOLUME_DEFAULT;}
++ ssize_t n=read(fd,b,sizeof(b)-1);close(fd);
++ if(n!=st.st_size||b[n-1]!='\n'||memchr(b,0,n))return LSC_VOLUME_DEFAULT;
++ b[n-1]=0;return lsc_volume_valid(b)?atoi(b):LSC_VOLUME_DEFAULT;
++}
++#endif

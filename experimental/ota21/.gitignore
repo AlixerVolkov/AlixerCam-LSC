@@ -1,0 +1,14 @@
+*.o
+*.a
+*.so
+*.pem
+*.key
+*.bin
+*.alixerota
+*.zip
+*.sqsh4
+hardware-host
+mqtt-hardware
+test-performance
+test-states
+__pycache__/

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AlixerCam · Hardware</title>
+<style>
+:root{color-scheme:dark;--bg:#10151e;--card:#1b2432;--ink:#eef3ff;--muted:#a9b5c8;--accent:#78a9ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+main{max-width:980px;margin:auto;padding:20px}header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+h1{font-size:25px;margin:0}h2{font-size:18px;margin:0 0 12px}p,small{color:var(--muted);line-height:1.5}
+a{color:var(--accent)}section{background:var(--card);border:1px solid #334258;border-radius:12px;padding:16px;min-width:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(275px,1fr));gap:14px}
+button,input{font:inherit}button{border:1px solid #526783;background:#263a54;color:var(--ink);border-radius:8px;padding:9px 13px;cursor:pointer;margin:3px}
+button:hover{background:#355783}button:disabled{opacity:.45;cursor:default}button.stop{background:#712f3b}
+.bad{color:#ffb4b4}.info{color:var(--accent)}.stat{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:12px 0}
+.stat div{padding:10px;background:#141d2a;border-radius:8px}.stat b{display:block;color:var(--ink);font-size:18px}.stat small{font-size:12px}
+#log{min-height:44px;background:#141d2a;padding:12px;border-radius:8px;margin:14px 0;white-space:pre-wrap}
+.dpad{display:grid;grid-template-columns:repeat(3,60px);justify-content:center;gap:4px}.dpad button{margin:0}
+.preset{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0}.preset b{width:24px}
+input[type=range]{width:100%;accent-color:var(--accent)}
+</style>
+<main><header><div><h1>AlixerCam LSC</h1><p>OTA20 · Portal unificado</p></div><a id="recovery" href="/">Recuperación / OTA</a></header>
+<div id="log" role="status">Conectando...</div>
+<div class="grid">
+<section><h2>Visión nocturna</h2><div class="stat"><div><small>Modo</small><b id="vision">—</b></div><div><small>Política</small><b id="policy">—</b></div><div><small>ADC</small><b id="adc">—</b></div><div><small>IR</small><b id="ir">—</b></div></div>
+<button data-k="vision" data-v="day">Día</button><button data-k="vision" data-v="ir">IR</button><button data-k="vision" data-v="color">Color</button><button data-k="vision" data-v="auto">Automático</button><button data-k="vision" data-v="manual">Manual</button>
+<p>La luz blanca no desactiva el modo automático. Con luz blanca manual encendida se conserva el modo de visión; al apagarla, el sensor vuelve a evaluarse.</p></section>
+<section><h2>Iluminación</h2><p>LED azul de estado: <b id="blue">—</b></p><button data-k="status_led" data-v="ON">Encender</button><button data-k="status_led" data-v="OFF">Apagar</button>
+<p>Luz blanca: <b id="white">—</b></p><button data-k="white_light" data-v="ON">Encender</button><button data-k="white_light" data-v="OFF">Apagar</button><p><label for="brightness">Intensidad <span id="level">50%</span></label></p><input type="range" min="0" max="100" value="50" id="brightness"><button id="apply-light">Aplicar intensidad</button></section>
+<section><h2>Pan / Tilt</h2><p id="ptz-state">Sin referencia confirmada.</p><div class="dpad"><span></span><button data-k="ptz" data-v="up">↑</button><span></span><button data-k="ptz" data-v="left">←</button><button class="stop" data-k="ptz" data-v="stop">■</button><button data-k="ptz" data-v="right">→</button><span></span><button data-k="ptz" data-v="down">↓</button><span></span></div><button data-k="home" data-v="1">Centro</button><button data-k="home" data-v="save">Guardar como centro</button><p>Calibración mecánica y autorización local obligatorias antes de controlar motores desde la red.</p></section>
+<section><h2>Presets</h2><div id="presets"></div><p>Cuatro posiciones persistentes. Para usarlas después de reiniciar, hay que confirmar de nuevo la referencia mecánica.</p></section>
+<section><h2>Orientación</h2><p>Selecciona la orientación. Se aplica en directo; confirma la imagen. <b id="orientation">—</b> · <span id="orientation-result">—</span></p><button data-k="orientation" data-v="normal">Normal</button><button data-k="orientation" data-v="rotate180">180°</button><button data-k="orientation" data-v="flip">Vertical</button><button data-k="orientation" data-v="mirror">Horizontal</button></section><section><h2>Audio</h2><p>Micrófono RTSP: <b id="mic">—</b></p><button data-k="audio" data-v="mic-on">Habilitar</button><button data-k="audio" data-v="mic-off">Deshabilitar</button>
+<p>El micrófono se activa sin reiniciar. Los clientes RTSP anteriores deben reconectar para recibir la nueva pista de audio.</p><button id="listen">Escuchar cámara</button><button id="listen-stop" class="stop" disabled>Dejar de escuchar</button><small id="listen-state">Escucha detenida.</small>
+<p>Altavoz: <b id="speaker">—</b></p><button data-k="audio" data-v="speaker-on">Habilitar</button><button data-k="audio" data-v="speaker-off">Deshabilitar</button><p>Volumen configurado: <b id="speaker-volume-current">—</b> dB</p>
+<label for="speaker-volume">Volumen (dB)</label><input id="speaker-volume" type="number" min="-40" max="0" step="1" value="-24">
+<button id="speaker-volume-save">Guardar volumen</button><small>Se aplica al comenzar la siguiente sesión de audio.</small>
+<button id="test-tone">Tono de prueba</button><button id="talk">Hablar</button><button id="talk-stop" class="stop" disabled>Finalizar</button><small>Para hablar, el navegador debe confiar en el certificado HTTPS. Audio G.711 µ-law en paquetes de hasta 200 ms; compatible con retorno RTSP TCP cuando está habilitado; pendiente de validación física.</small></section>
+<section><h2>Estado multimedia</h2><div class="stat"><div><small>Servicio</small><b id="media">—</b></div><div><small>RTSP</small><b>8554</b></div></div><p>Vídeo RTSP principal y secundario, ONVIF y JPEG. El portal de recuperación es independiente.</p><button id="restart">Reiniciar multimedia</button><p>Reinicio del servicio: <b id="restart-state">—</b></p></section>
+</div><section><h2>Identidad y MQTT</h2><p>El identificador Discovery se conserva. El nombre de red se aplica tras reiniciar.</p>
+<label>Hostname <input id="id-hostname" maxlength="63"></label><button id="id-save-name">Guardar hostname</button>
+<form id="id-mqtt"><label>Transporte <select id="id-transport"><option value="tls">TLS seguro</option><option value="tcp">TCP sin cifrar</option></select></label>
+<label>Servidor <input id="id-host" required></label><label>Puerto <input id="id-port" type="number" min="1" max="65535" required></label>
+<label>Cliente MQTT <input id="id-client" maxlength="23" required></label><label>Prefijo MQTT <input id="id-base" required></label><label>NTP <input id="id-ntp" required></label>
+<label>Usuario (vacío = anónimo) <input id="id-user"></label><label>Contraseña <input id="id-password" type="password" autocomplete="new-password"></label>
+<label><input id="id-keep" type="checkbox"> Conservar contraseña actual</label>
+<label>Importar CA PEM <input id="id-ca" type="file" accept=".pem,.crt,.cer"></label><p id="id-ca-status"></p>
+<label><input id="id-enabled" type="checkbox" checked> MQTT habilitado</label><label><input id="id-discovery" type="checkbox" checked> Home Assistant Discovery</label>
+<p>TCP no cifra los datos. No hay cambio automático de TLS a TCP. Un PEM vacío conserva la CA existente.</p><button type="submit">Aplicar MQTT</button></form>
+<p id="id-result" role="status"></p></section><section id="firmware"><h2>Firmware OTA</h2><p>Selecciona un paquete diferencial firmado para esta versión de APP. Validar no escribe la memoria. Actualizar detiene temporalmente los servicios y reinicia la cámara.</p><label for="ota-file">Paquete .alixerota</label><input id="ota-file" type="file" accept=".alixerota"><p><button id="ota-validate" type="button">Validar firmware</button> <button id="ota-install" type="button">Actualizar firmware</button></p><p id="ota-result" role="status"></p><p>Último estado: <span id="ota-status">Consultando...</span></p></section></main>
+<script>
+const $=id=>document.getElementById(id);let latest={},talking=false,ctx=null,stream=null,node=null,sink=null,pending=false,listening=false,listenCtx=null,listenSeq=0,listenNext=0,listenGeneration=0;
+$('recovery').href='#firmware';
+function log(t,bad=false){$('log').textContent=t;$('log').className=bad?'bad':'info'}
+async function cmd(k,v){try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'text/plain; charset=UTF-8','X-Alixer-Action':'hardware'},body:k+' '+v,cache:'no-store',credentials:'same-origin'});log('HTTP '+r.status+' · '+await r.text(),!r.ok);await refresh();return r.ok}catch(e){log('Error de comunicación: '+e.message,true);return false}}
+document.querySelectorAll('button[data-k]').forEach(b=>b.onclick=()=>cmd(b.dataset.k,b.dataset.v));
+for(let i=1;i<=4;i++){const d=document.createElement('div');d.className='preset';const b=document.createElement('b');b.textContent=i;d.append(b);for(const [v,t] of [['save','Guardar'],['go','Ir'],['delete','Borrar']]){const x=document.createElement('button');x.textContent=t;x.dataset.k='preset';x.dataset.v=v+i;x.onclick=()=>cmd('preset',v+i);d.append(x)}$('presets').append(d)}
+$('brightness').oninput=e=>$('level').textContent=e.target.value+'%';$('apply-light').onclick=()=>cmd('white_light/brightness',$('brightness').value);
+function on(v){return v<0?'Desconocido':v?'ON':'OFF'}
+async function refresh(){if(window.otaBusy)return;try{const r=await fetch('/api/status',{cache:'no-store',credentials:'same-origin'});if(!r.ok){log(await r.text(),true);return}latest=await r.json();$('speaker-volume-current').textContent=latest.speaker_volume_db;for(const id of ['vision','policy','adc','media'])$(id).textContent=latest[id];for(const id of ['blue','ir','white'])$(id).textContent=on(latest[id]);$('mic').textContent=(latest.microphone_enabled?'Configurado':'Desactivado')+' · '+latest.microphone;$('speaker').textContent=(latest.speaker_enabled?'Habilitado':'Deshabilitado')+' · '+latest.speaker;$('ptz-state').textContent=!latest.ptz_calibrated?'Sin calibrar':!latest.ptz_network?'Calibrado, red deshabilitada':latest.ptz_moving?'En movimiento':'Listo';document.querySelectorAll('button[data-k]').forEach(b=>{if(['ptz','home','preset'].includes(b.dataset.k)&&b.dataset.v!=='stop')b.disabled=!latest.ptz_calibrated||!latest.ptz_network||latest.ptz_moving||(b.dataset.k==='preset'&&b.dataset.v.startsWith('go')&&!latest.presets[Number(b.dataset.v.slice(-1))-1])});$('talk').disabled=talking||!latest.speaker_enabled;$('test-tone').disabled=talking||!latest.speaker_enabled||latest.media!=='healthy';$('listen').disabled=listening||talking||!latest.microphone_enabled||latest.media!=='healthy';$('listen-stop').disabled=!listening;$('orientation').textContent=latest.orientation;$('orientation-result').textContent=latest.orientation_result;$('restart-state').textContent=latest.restart;$('restart').disabled=latest.restart==='stopping'||latest.restart==='launching';$('talk-stop').disabled=!talking}catch(e){log('Estado no disponible',true)}}
+function ulaw(s){let x=Math.max(-32635,Math.min(32635,Math.round(s*32767)));let sign=x<0?128:0;if(x<0)x=-x;x+=132;let exp=7;for(let mask=0x4000;exp>0&&!(x&mask);mask>>=1)exp--;return (~(sign|(exp<<4)|((x>>(exp+3))&15)))&255}
+async function sendAudio(b){if(pending)return;pending=true;try{const r=await fetch('/api/talkback',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Alixer-Action':'talkback'},body:b,cache:'no-store',credentials:'same-origin'});if(!r.ok)log('Audio HTTP '+r.status+' · '+await r.text(),true)}catch(e){log('Audio: comunicación interrumpida',true)}finally{pending=false}}
+$('speaker-volume-save').onclick=()=>cmd('speaker_volume',$('speaker-volume').value);
+$('test-tone').onclick=()=>cmd('audio','tone');
+$('talk').onclick=async()=>{if(talking)return;stopListen();try{stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});ctx=new AudioContext();await ctx.resume();const src=ctx.createMediaStreamSource(stream);node=ctx.createScriptProcessor(2048,1,1);sink=ctx.createGain();sink.gain.value=0;let phase=0,sum=0,count=0,packet=[];node.onaudioprocess=e=>{if(!talking)return;const x=e.inputBuffer.getChannelData(0);for(const v of x){sum+=v;count++;phase+=8000;if(phase>=ctx.sampleRate){phase-=ctx.sampleRate;packet.push(ulaw(sum/count));sum=0;count=0;if(packet.length===1600){sendAudio(Uint8Array.from(packet));packet=[]}}}};src.connect(node);node.connect(sink);sink.connect(ctx.destination);talking=true;refresh();log('Micrófono del navegador activo')}catch(e){stopTalk();log('Micrófono no disponible: comprueba permisos y certificado HTTPS',true)}};
+function stopTalk(){talking=false;if(node)node.disconnect();if(sink)sink.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)ctx.close();ctx=stream=node=sink=null;refresh()}
+
+function decodeUlaw(u){u=(~u)&255;let t=((u&15)<<3)+132;t<<=(u&112)>>4;return ((u&128)?132-t:t-132)/32768}
+async function listenLoop(g){
+    if(!listening||g!==listenGeneration)return;
+    try{
+        const r=await fetch('/api/listen',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Alixer-Action':'listen'},body:Uint8Array.of(1),cache:'no-store',credentials:'same-origin'});
+        if(!listening||g!==listenGeneration)return;
+        if(r.status===200){
+            const raw=await r.arrayBuffer();
+            if(!listening||g!==listenGeneration)return;
+            if(raw.byteLength!==4004)throw Error('Paquete de micrófono incorrecto');
+            const seq=new DataView(raw).getUint32(0,false);
+            if(seq!==listenSeq){
+                const b=new Uint8Array(raw,4);const sound=listenCtx.createBuffer(1,b.length,8000);const samples=sound.getChannelData(0);
+                for(let i=0;i<b.length;i++)samples[i]=decodeUlaw(b[i]);
+                const now=listenCtx.currentTime;if(listenNext<now||listenNext>now+1.5||seq!==((listenSeq+1)>>>0))listenNext=now+.06;
+                const src=listenCtx.createBufferSource();src.buffer=sound;src.connect(listenCtx.destination);src.start(listenNext);listenNext+=sound.duration;listenSeq=seq;
+                $('listen-state').textContent='Recibiendo audio de la cámara';
+            }
+        }else if(r.status===204){$('listen-state').textContent='Esperando audio de la cámara…'}
+        else{throw Error('HTTP '+r.status+' · '+await r.text())}
+    }catch(e){if(listening&&g===listenGeneration){stopListen();log('Escucha: '+e.message,true)}return}
+    if(listening&&g===listenGeneration)setTimeout(()=>listenLoop(g),350);
+}
+function stopListen(){
+    listening=false;listenGeneration++;if(listenCtx){listenCtx.close().catch(()=>{});listenCtx=null}listenNext=0;listenSeq=0;
+    $('listen-state').textContent='Escucha detenida';$('listen-stop').disabled=true;
+}
+$('listen').onclick=async()=>{if(listening||talking)return;try{listenCtx=new AudioContext();await listenCtx.resume();listening=true;const g=++listenGeneration;$('listen').disabled=true;$('listen-stop').disabled=false;refresh();listenLoop(g)}catch(e){stopListen();log('No se pudo iniciar reproducción: '+e.message,true)}};
+$('listen-stop').onclick=()=>{stopListen();refresh()};
+$('restart').onclick=()=>{if(confirm('¿Reiniciar solo el servicio multimedia? Se interrumpirá temporalmente el vídeo.')){stopListen();stopTalk();cmd('media','restart')}};
+$('talk-stop').onclick=stopTalk;window.addEventListener('pagehide',()=>{stopListen();if(stream)stream.getTracks().forEach(t=>t.stop())});refresh();setInterval(refresh,2000);
+
+</script><script>
+(()=>{const el=k=>document.getElementById("id-"+k),out=el("result");
+const read=async()=>{const r=await fetch("/api/identity",{cache:"no-store"});if(!r.ok)throw Error(await r.text());const v=Object.fromEntries((await r.text()).trim().split("\n").map(x=>{const i=x.indexOf("=");return [x.slice(0,i),x.slice(i+1)];}));
+for(const k of ["hostname","host","port","client","base","ntp","user"])el(k).value=v[k]||"";
+el("transport").value=v.transport||"tls";el("port").value=v.port||"8883";el("enabled").checked=v.enabled!=="0";el("discovery").checked=v.discovery!=="0";el("keep").checked=!!v.user;el("ca-status").textContent=v.ca_present==="1"?"CA existente: se conserva salvo importar otra":"Sin CA configurada";};
+const send=async(path,body)=>{const r=await fetch(path,{method:"POST",headers:{"Content-Type":"text/plain","X-Alixer-Action":"identity"},body});out.textContent=await r.text();if(!r.ok)throw Error(out.textContent);};
+el("transport").onchange=()=>{el("port").value=el("transport").value==="tls"?"8883":"1883";};
+el("save-name").onclick=async()=>{try{const n=el("hostname").value;if(!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(n))throw Error("Hostname no válido");await send("/api/hostname",n+"\n");}catch(e){out.textContent=e.message;}};
+el("mqtt").onsubmit=async e=>{e.preventDefault();try{const keys=["transport","host","port","user","password","client","base","ntp"];const rows=keys.map(k=>{const v=el(k).value;if(/[\r\n\x00]/.test(v))throw Error("Campo no válido");return k+"="+v;});if(el("keep").checked&&el("user").value&&!el("password").value)rows.push("password_keep=1");rows.push("enabled="+(el("enabled").checked?1:0),"discovery="+(el("discovery").checked?1:0),"ca_pem_begin");const file=el("ca").files[0];if(file&&file.size>12288)throw Error("PEM demasiado grande");const pem=file?await file.text():"";if(pem.includes("PRIVATE KEY"))throw Error("No se admiten claves privadas");if(el("transport").value==="tcp"&&!confirm("MQTT TCP sin cifrado. ¿Aplicar?"))return;await send("/api/mqtt-settings",rows.join("\n")+"\n"+pem+"\n");el("password").value="";el("ca").value="";await read();}catch(e){out.textContent=e.message;}};
+read().catch(e=>out.textContent=e.message);})();
+async function uploadOTA(install){const file=document.querySelector('#ota-file').files[0],out=document.querySelector('#ota-result'),buttons=['ota-validate','ota-install'].map(id=>document.getElementById(id));if(location.protocol!=='https:'||!file){out.textContent='Selecciona el paquete de firmware.';return;}if(file.size<4492||file.size>5248392||await file.slice(0,7).text()!=='ALXDLT1'){out.textContent='Solo se admiten paquetes diferenciales firmados.';return;}if(install&&!confirm('¿Instalar '+file.name+' y reiniciar? No desconectes la alimentación.'))return;window.otaBusy=true;buttons.forEach(b=>b.disabled=true);let started=false;out.textContent='Verificando paquete...';try{const headers={'Content-Type':'application/octet-stream'};headers['X-Alixer-Action']=install?'install':'validate';const res=await fetch(install?'api/ota_install':'api/ota_delta_check',{method:'POST',headers,body:file,cache:'no-store'});out.textContent=await res.text();if(install&&res.status===202){started=true;out.textContent+=' Vuelve a abrir el portal tras el reinicio.';return;}}catch(e){out.textContent='Comunicación interrumpida. Si iniciaste una actualización, consulta el estado antes de repetirla.';}finally{if(!started){window.otaBusy=false;buttons.forEach(b=>b.disabled=false);}}}
+document.querySelector('#ota-validate').onclick=()=>uploadOTA(false);document.querySelector('#ota-install').onclick=()=>uploadOTA(true);
+fetch('api/ota_status',{cache:'no-store'}).then(r=>r.text()).then(s=>document.querySelector('#ota-status').textContent=s).catch(()=>document.querySelector('#ota-status').textContent='No disponible');
+
+</script></html>
