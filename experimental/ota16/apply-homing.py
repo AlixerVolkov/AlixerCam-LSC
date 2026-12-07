@@ -14,7 +14,8 @@ rep(p,'#define NET_RUNTIME STATE "ptz-network-enable"',r'''#define NET_RUNTIME S
 #define BOOT_HOME "/etc/config/alixer-ptz-boot-home"
 #define HOME_PENDING "/etc/config/alixer-ptz-home-pending"
 #define HOME_OBSERVED STATE "ptz-homing-observed"
-#define HOME_DONE STATE "ptz-homing-done"''')
+#define HOME_DONE STATE "ptz-homing-done"
+#define HOME_SAVED STATE "ptz-homing-home-saved"''')
 rep(p,'static int permit_read(void){',r'''
 static int private_empty(const char *p){
     struct stat s;
@@ -88,12 +89,12 @@ rep(p,'    /* Local console only. This permission never establishes a reference.
     if(argc==3&&!strcmp(argv[1],"homing-confirm")&&!strcmp(argv[2],"I_VERIFIED_PHYSICAL_CENTER")){
         if(!flag(HOME_DONE)||!good(0,s[0])||!good(1,s[1])||
             s[0][1]!=totals[0]/2||s[1][1]!=totals[1]/2)goto done;
-        if(mark(MARK)||mark(HOME_OBSERVED)||permit_restore())goto done;
+        if(mark(MARK)||mark(HOME_OBSERVED)||permit_restore()){unlink(MARK);unlink(NET_RUNTIME);unlink(HOME_OBSERVED);goto done;}
         if(unlink(HOME_PENDING)&&errno!=ENOENT){unlink(MARK);unlink(NET_RUNTIME);unlink(HOME_OBSERVED);goto done;}
         sync();unlink(HOME_DONE);puts("Physical reference confirmed; save your preferred Home after moving");rc=0;goto done;
     }
     if(argc==3&&!strcmp(argv[1],"boot-home-enable")&&!strcmp(argv[2],"I_VERIFIED_SUPERVISED_HOMING")){
-        if(!flag(HOME_OBSERVED)||!flag(MARK)||!good(0,s[0])||!good(1,s[1]))goto done;
+        if(!flag(HOME_OBSERVED)||!flag(HOME_SAVED)||!flag(MARK)||!good(0,s[0])||!good(1,s[1]))goto done;
         int h[2];if(load_preset(0,&h[0],&h[1])){fputs("Save a verified Home before enabling boot homing\n",stderr);goto done;}
         if(persistent_mark(BOOT_HOME))goto done;
         puts("Boot homing enabled: OEM mechanical sweep then saved Home; no retry on failed attempt");rc=0;goto done;
@@ -104,7 +105,7 @@ rep(p,'    /* Local console only. This permission never establishes a reference.
         /* Failure or interrupted power leaves the persistent latch present.
          * Never automatically retry a potentially jammed mechanism. */
         if(persistent_mark(HOME_PENDING))goto done;
-        homing=1;unlink(MARK);unlink(NET_RUNTIME);unlink(HOME_OBSERVED);unlink(HOME_DONE);
+        homing=1;unlink(MARK);unlink(NET_RUNTIME);unlink(HOME_OBSERVED);unlink(HOME_DONE);unlink(HOME_SAVED);
         if(mark(MOVING))goto done;moving=1;
         int target[2]={totals[0]/2,totals[1]/2};
         if(boot&&load_preset(0,&target[0],&target[1]))goto done;
@@ -129,13 +130,18 @@ rep(p,'    /* Local console only. This permission never establishes a reference.
         rc=0;show(0,s[0]);show(1,s[1]);goto done;
     }
     /* Local console only. This permission never establishes a reference. */''')
-rep(p,'        unlink(MARK);unlink(STATE "ptz-network-enable");', '        unlink(MARK);unlink(STATE "ptz-network-enable");unlink(HOME_DONE);unlink(HOME_OBSERVED);')
+rep(p,'        unlink(MARK);unlink(STATE "ptz-network-enable");', '        unlink(MARK);unlink(STATE "ptz-network-enable");unlink(HOME_DONE);unlink(HOME_OBSERVED);unlink(HOME_SAVED);')
 rep(p,'done:\n    if(moving){',r'''done:
     if(homing&&rc){
         stop_all(fd);unlink(MARK);unlink(NET_RUNTIME);unlink(HOME_DONE);unlink(HOME_OBSERVED);
         fputs("Homing failed or interrupted; automatic retry inhibited. Inspect locally.\n",stderr);
     }
     if(moving){''')
+rep(p,'    if(argc==2&&!strcmp(argv[1],"home-save")){rc=save_preset(0,target[0],target[1])?1:0;goto done;}',r'''    if(argc==2&&!strcmp(argv[1],"home-save")){
+        rc=save_preset(0,target[0],target[1])?1:0;
+        if(!rc&&flag(HOME_OBSERVED)&&mark(HOME_SAVED))rc=1;
+        goto done;
+    }''')
 # No automatic permission to home from HTTP, ONVIF or MQTT. Existing local
 # network-enable command is distinct from boot-home-enable.
 p=a/"hardware.html"
