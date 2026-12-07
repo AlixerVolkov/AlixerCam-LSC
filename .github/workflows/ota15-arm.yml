@@ -524,6 +524,10 @@ jobs:
           grep -E 'active capability probe|return track lost|wrong media|PASS five|PASS repeated|AssertionError|HTTPError' "$GITHUB_WORKSPACE/ota15-baseline.txt" || true
           python3 "$GITHUB_WORKSPACE/experimental/ota15/apply-rtsp-reconnect.py"
           sed -i "s/0.3.0-lsc-ota14-compatibility/0.3.0-lsc-ota15-reconnect/g" include/ipcd.h
+          python3 "$GITHUB_WORKSPACE/experimental/ota15/apply-vision-ptz.py" "$GITHUB_WORKSPACE/ota11-assets"
+          gcc -std=gnu99 -Wall -Wextra -Os test-ota15-white.c -o test-ota15-white
+          gcc -std=gnu99 -Wall -Wextra -Os test-ota15-ptz-permission.c -o test-ota15-ptz-permission
+          { ./test-ota15-white; ./test-ota15-ptz-permission; } | tee "$GITHUB_WORKSPACE/ota15-policy-tests.txt"
           timeout 90s "$GITHUB_WORKSPACE/protocol-venv/bin/python" "$GITHUB_WORKSPACE/experimental/ota15/test-reconnect.py" "$GITHUB_WORKSPACE/go2rtc-test" 2>&1 | tee "$GITHUB_WORKSPACE/ota15-protocol-tests.txt"
           gcc -std=gnu99 -Wall -Wextra -Os test-ota13-pcmu.c -o test-ota13-pcmu-host
           ./test-ota13-pcmu-host
@@ -564,7 +568,7 @@ jobs:
           cp ipcd/src/ipcd/ipcd link-report/ipcd-lab
           cp ipcd/src/ipcd/lsc-ptz link-report/lsc-ptz
           cp fanout-test.txt link-report/fanout-test.txt
-          cp ota15-protocol-tests.txt ota15-baseline.txt link-report/
+          cp ota15-protocol-tests.txt ota15-baseline.txt ota15-policy-tests.txt link-report/
           cp ipcd/src/ipcd/test-fanout-arm link-report/test-fanout-arm
           cp ipcd/src/ipcd/test-ota13-pcmu-arm link-report/test-ota13-pcmu-arm
           git -C ipcd show HEAD:LICENSE > link-report/LICENSE
