@@ -172,4 +172,46 @@ int main(void){
     puts("PASS explicit boot homing opt-in and persistent interrupted-attempt latch");
 }
 ''')
+# Verify exact production reference_axis against simulated driver state.
+s=Path("lsc-ptz.c").read_text()
+fn=s[s.index("static int reference_axis("):s.index("static int save_preset(")]
+Path("test-ota16-homing.c").write_text(r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <time.h>
+#define GET 0x40046d43
+#define INIT 0x40046d00
+#define MOVE 0x40046d40
+#define OEM_HOME 0x40046d60
+static const int totals[]={3868,1137};
+static int32_t state[8];static int axis,steps,calls,fail,abort_now;
+static int homing_abort(void){return abort_now;}
+static int get(int fd,int32_t s[8]){(void)fd;memcpy(s,state,32);return 0;}
+static int good(int i,const int32_t s[8]){
+    return !s[0]&&s[2]==200&&s[4]==4096&&s[5]==totals[i]&&s[6]==50&&s[1]>=100&&s[1]<=totals[i]-100;
+}
+static void usleep(unsigned n){(void)n;}
+static int ioctl(int fd,unsigned long cmd,int32_t *p){
+    (void)fd;calls++;
+    if(cmd==INIT){assert(p[0]==totals[axis]/2&&p[1]==200&&p[2]==4096&&p[3]==totals[axis]&&p[4]==50);
+        state[1]=p[0];state[2]=p[1];state[4]=p[2];state[5]=p[3];state[6]=p[4];return 0;}
+    if(cmd==OEM_HOME){assert(p[0]==-1&&p[1]==-1);p[0]=totals[axis];p[1]=totals[axis]-50;state[1]=p[1];if(fail)p[0]--;return 0;}
+    if(cmd==MOVE){assert(*p==-32);steps+=32;state[1]+=*p;return 0;}
+    assert(0);return -1;
+}
+'''+fn+r'''
+int main(void){
+    int32_t s[8];
+    for(axis=0;axis<2;axis++){
+        memset(state,0,sizeof(state));state[4]=4096;get(0,s);calls=steps=0;
+        assert(!reference_axis(0,axis,s));assert(calls==4&&steps==64&&s[1]==totals[axis]-114&&good(axis,s));
+    }
+    axis=0;get(0,s);calls=steps=0;fail=1;assert(reference_axis(0,axis,s));assert(calls==2&&!steps);
+    fail=0;abort_now=1;calls=0;assert(reference_axis(0,axis,s));assert(!calls);
+    puts("PASS OEM homing ABI, guarded retreat, invalid result and abort handling (mock driver)");
+}
+''')
 print("PASS OTA16 supervised OEM homing and boot authorization anchors")
