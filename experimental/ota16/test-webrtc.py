@@ -98,7 +98,11 @@ with tempfile.TemporaryDirectory(prefix="lsc-protocol-") as tmp:
         if len(sys.argv)>1:
             goexe=str(pathlib.Path(sys.argv[1]).resolve())
             cfg=work/"go2rtc.yaml"
-            cfg.write_text('api:\n  listen: "127.0.0.1:11984"\nrtsp:\n  listen: "127.0.0.1:18555"\nwebrtc:\n  listen: "127.0.0.1:18556"\n  candidates: ["127.0.0.1:18556"]\n  ice_servers: []\nlog:\n  level: debug\nstreams:\n  fixture: "rtsp://fixture:fixture-pass-14@127.0.0.1:18554/main"\n  fixture_sub: "rtsp://fixture:fixture-pass-14@127.0.0.1:18554/sub#backchannel=0"\n')
+            from aioice.ice import get_host_addresses
+            hosts=get_host_addresses(use_ipv4=True,use_ipv6=False)
+            assert hosts,"CI runner has no non-loopback ICE address"
+            ice_host=hosts[0]
+            cfg.write_text('api:\n  listen: "127.0.0.1:11984"\nrtsp:\n  listen: "127.0.0.1:18555"\nwebrtc:\n  listen: "127.0.0.1:18556"\n  candidates: ["127.0.0.1:18556"]\n  ice_servers: []\nlog:\n  level: debug\nstreams:\n  fixture: "rtsp://fixture:fixture-pass-14@127.0.0.1:18554/main"\n  fixture_sub: "rtsp://fixture:fixture-pass-14@127.0.0.1:18554/sub#backchannel=0"\n'.replace("127.0.0.1:18556",ice_host+":18556"))
             log=open(work/"go2rtc.log","w+")
             go=subprocess.Popen([goexe,"-config",str(cfg)],stdout=log,stderr=subprocess.STDOUT)
             base="http://127.0.0.1:11984/api/streams"
