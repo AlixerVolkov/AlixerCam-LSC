@@ -1,0 +1,16 @@
+name: Publish OTA21 source release
+on:
+  push:
+    branches: ['release/v21.0-rc1']
+    paths: ['.github/workflows/publish-ota21-source.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the reviewed source commit as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v21.0-rc1 --repo "$GITHUB_REPOSITORY" --target a07dd340413bf708d271becbdad0d8c26e7df2f1 --prerelease --title "AlixerCam OTA21 RC1 (source only)" --notes "Final development candidate for LSC3206233. Unified HTTPS, configurable MQTT TCP/TLS, fast Home Assistant state updates, PTZ, HD talkback and corrected diagnostics. Source and build notes only. No OEM images, device-specific OTA packages or private signing material are distributed. See experimental/ota21/README.md and CHANGELOG.md."
